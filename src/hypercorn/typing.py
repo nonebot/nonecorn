@@ -85,6 +85,7 @@ class HTTPResponseBodyEvent(TypedDict):
     type: Literal["http.response.body"]
     body: bytes
     more_body: bool
+    flush: NotRequired[bool]
     headers: NotRequired[Iterable[tuple[bytes, bytes]]]
 
 
@@ -100,6 +101,7 @@ class HTTPZeroCopySendEvent(TypedDict):
     offset: Optional[int]
     count: Optional[int]
     more_body: Optional[bool]
+    headers: NotRequired[Iterable[tuple[bytes, bytes]]]
 
 
 class HTTPResponseTrailersEvent(TypedDict):
@@ -116,6 +118,7 @@ class HTTPEarlyHintEvent(TypedDict):
 class HTTPResponsePathsendEvent(TypedDict):
     type: Literal["http.response.pathsend"]
     path: str
+    more_body: NotRequired[bool]
 
 
 class HTTPDisconnectEvent(TypedDict):
@@ -208,6 +211,7 @@ ASGISendEvent = (
     | HTTPResponseBodyEvent
     | HTTPServerPushEvent
     | HTTPZeroCopySendEvent
+    | HTTPResponsePathsendEvent
     | HTTPResponseTrailersEvent
     | HTTPEarlyHintEvent
     | HTTPDisconnectEvent

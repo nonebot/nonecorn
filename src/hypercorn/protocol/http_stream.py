@@ -142,7 +142,7 @@ class HTTPStream:
 
     async def app_send(self, message: ASGISendEvent | None) -> None:
         if message is None:  # ASGI App has finished sending messages
-            if not self.closed:
+            if not self.closed and self.state != ASGIHTTPState.CLOSED:
                 # Cleanup if required
                 if self.state == ASGIHTTPState.REQUEST:
                     await self._send_error_response(500)
@@ -203,20 +203,14 @@ class HTTPStream:
                         Body(
                             stream_id=self.stream_id,
                             data=bytes(message.get("body", b"")),
-                            flush=message.get("flush", False),  # or self.trailers_expected,
+                            flush=message.get("flush", False),
                         )
                     )
 
                 if not message.get("more_body", False) and not self.trailers_expected:
-                    if self.state != ASGIHTTPState.CLOSED:
-                        self.state = ASGIHTTPState.CLOSED
-                        await self.config.log.access(
-                            self.scope, self.response, time() - self.start_time
-                        )
-                        await self.send(
-                            EndBody(stream_id=self.stream_id, headers=message.get("headers", []))
-                        )
-                        await self.send(StreamClosed(stream_id=self.stream_id))
+                    await self._send_closed(
+                        EndBody(stream_id=self.stream_id, headers=list(message.get("headers", [])))
+                    )
             elif (
                 message["type"] == "http.response.zerocopysend"
                 and self.state == ASGIHTTPState.RESPONSE
@@ -235,15 +229,9 @@ class HTTPStream:
                     )
 
                 if not message.get("more_body", False) and not self.trailers_expected:
-                    if self.state != ASGIHTTPState.CLOSED:
-                        self.state = ASGIHTTPState.CLOSED
-                        await self.config.log.access(
-                            self.scope, self.response, time() - self.start_time
-                        )
-                        await self.send(
-                            EndBody(stream_id=self.stream_id, headers=message.get("headers", []))
-                        )
-                        await self.send(StreamClosed(stream_id=self.stream_id))
+                    await self._send_closed(
+                        EndBody(stream_id=self.stream_id, headers=list(message.get("headers", [])))
+                    )
             elif (
                 message["type"] == "http.response.pathsend" and self.state == ASGIHTTPState.RESPONSE
             ):
@@ -271,13 +259,7 @@ class HTTPStream:
                                 await self.send(Body(stream_id=self.stream_id, data=chunk))
 
                 if not message.get("more_body", False) and not self.trailers_expected:
-                    if self.state != ASGIHTTPState.CLOSED:
-                        self.state = ASGIHTTPState.CLOSED
-                        await self.config.log.access(
-                            self.scope, self.response, time() - self.start_time
-                        )
-                        await self.send(EndBody(stream_id=self.stream_id))
-                        await self.send(StreamClosed(stream_id=self.stream_id))
+                    await self._send_closed(EndBody(stream_id=self.stream_id))
             elif (
                 message["type"] == "http.response.trailers"
                 and self.state == ASGIHTTPState.REQUEST
@@ -288,38 +270,37 @@ class HTTPStream:
                 headers = build_and_validate_headers(message.get("headers", []))
                 self.response = {"type": "http.response.start", "status": 200, "headers": headers}
                 self.trailers_expected = message.get("more_trailers", False)
-                self.state = (
-                    ASGIHTTPState.RESPONSE if self.trailers_expected else ASGIHTTPState.CLOSED
+                response = Response(
+                    stream_id=self.stream_id,
+                    headers=headers,
+                    status_code=200,
+                    end_stream=not self.trailers_expected,
                 )
-                await self.send(
-                    Response(
-                        stream_id=self.stream_id,
-                        headers=headers,
-                        status_code=200,
-                        end_stream=not self.trailers_expected,
-                    )
-                )
-                if not self.trailers_expected:
-                    await self.config.log.access(self.scope, self.response, time() - self.start_time)
-                    await self.send(StreamClosed(stream_id=self.stream_id))
+                if self.trailers_expected:
+                    self.state = ASGIHTTPState.RESPONSE
+                    await self.send(response)
+                else:
+                    await self._send_closed(response)
             elif (
                 message["type"] == "http.response.trailers" and self.state == ASGIHTTPState.RESPONSE
             ):
                 more_trailers = message.get("more_trailers", False)
-                if self._accepts_trailers():
-                    await self.send(
-                        TrailerHeadersSend(
-                            stream_id=self.stream_id,
-                            headers=build_and_validate_headers(message.get("headers", [])),
-                            end_stream=not more_trailers,
-                        )
+                if not self._accepts_trailers():
+                    if not more_trailers:
+                        await self._send_closed(EndBody(stream_id=self.stream_id))
+                else:
+                    trailers = TrailerHeadersSend(
+                        stream_id=self.stream_id,
+                        headers=build_and_validate_headers(message.get("headers", [])),
+                        end_stream=not more_trailers,
                     )
-                elif self.scope["http_version"] == "1.1":
-                    await self.send(EndBody(stream_id=self.stream_id))
-                if not more_trailers:
-                    if self.scope["http_version"] in ("2", "3"):
-                        await self.send(EndBody(stream_id=self.stream_id))
-                    await self.send(StreamClosed(stream_id=self.stream_id))
+                    if more_trailers:
+                        await self.send(trailers)
+                    elif self.scope["http_version"] == "2":
+                        # HTTP/2 uses EndBody to finish its send buffer.
+                        await self._send_closed(trailers, EndBody(stream_id=self.stream_id))
+                    else:
+                        await self._send_closed(trailers)
             else:
                 raise UnexpectedMessageError(self.state, message["type"])
 
@@ -328,16 +309,25 @@ class HTTPStream:
             name == b"te" and value.lower() == b"trailers" for name, value in self.scope["headers"]
         )
 
+    async def _send_closed(self, *events: Event, close_stream: bool = True) -> None:
+        if self.closed or self.state == ASGIHTTPState.CLOSED:
+            return
+        # Sending the final event may re-enter handle(StreamClosed) before we resume.
+        self.state = ASGIHTTPState.CLOSED
+        for event in events:
+            await self.send(event)
+        await self.config.log.access(self.scope, self.response, time() - self.start_time)
+        if close_stream:
+            await self.send(StreamClosed(stream_id=self.stream_id))
+
     async def _send_error_response(self, status_code: int) -> None:
-        await self.send(
+        self.response = {"type": "http.response.start", "status": status_code, "headers": []}
+        await self._send_closed(
             Response(
                 stream_id=self.stream_id,
                 headers=[(b"content-length", b"0"), (b"connection", b"close")],
                 status_code=status_code,
-            )
-        )
-        await self.send(EndBody(stream_id=self.stream_id))
-        self.state = ASGIHTTPState.CLOSED
-        await self.config.log.access(
-            self.scope, {"status": status_code, "headers": []}, time() - self.start_time
+            ),
+            EndBody(stream_id=self.stream_id),
+            close_stream=False,  # The caller handles cleanup for failed requests.
         )

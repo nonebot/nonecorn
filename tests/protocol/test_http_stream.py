@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, call
+from unittest.mock import ANY, AsyncMock, call
 
 import pytest
 import pytest_asyncio
@@ -12,12 +13,14 @@ from hypercorn.config import Config
 from hypercorn.logging import Logger
 from hypercorn.protocol.events import (
     Body,
-    TrailerHeadersSend,
     EndBody,
+    Event,
     InformationalResponse,
     Request,
     Response,
     StreamClosed,
+    TrailerHeadersSend,
+    ZeroCopySend,
 )
 from hypercorn.protocol.http_stream import ASGIHTTPState, HTTPStream
 from hypercorn.typing import (
@@ -54,6 +57,9 @@ async def test_handle_request_http_1(stream: HTTPStream, http_version: str) -> N
     )
     stream.task_group.spawn_app.assert_called()  # type: ignore
     scope = stream.task_group.spawn_app.call_args[0][2]  # type: ignore
+    extensions = {"http.response.trailers": {}, "http.response.pathsend": {}}
+    if stream.context.can_sendfile(False):
+        extensions["http.response.zerocopysend"] = {}
     assert scope == {
         "type": "http",
         "http_version": http_version,
@@ -67,7 +73,7 @@ async def test_handle_request_http_1(stream: HTTPStream, http_version: str) -> N
         "headers": [],
         "client": None,
         "server": None,
-        "extensions": {},
+        "extensions": extensions,
         "state": ConnectionState({}),
     }
 
@@ -101,6 +107,7 @@ async def test_handle_request_http_2(stream: HTTPStream) -> None:
         "server": None,
         "extensions": {
             "http.response.trailers": {},
+            "http.response.pathsend": {},
             "http.response.early_hint": {},
             "http.response.push": {},
         },
@@ -318,6 +325,84 @@ async def test_send_trailers_ignored(stream: HTTPStream) -> None:
         call(EndBody(stream_id=1)),
         call(StreamClosed(stream_id=1)),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["1.1", "2", "3"])
+async def test_close_during_final_trailers(stream: HTTPStream, version: str) -> None:
+    await stream.handle(
+        Request(1, [(b"te", b"Trailers")], version, "GET", b"/", ConnectionState({}))
+    )
+    await stream.app_send(
+        {"type": "http.response.start", "status": 200, "headers": [], "trailers": True}
+    )
+    await stream.app_send({"type": "http.response.body", "body": b"data", "more_body": False})
+    assert stream.state == ASGIHTTPState.RESPONSE
+
+    async def disconnect(event: Event) -> None:
+        if isinstance(event, TrailerHeadersSend):
+            assert stream.state == ASGIHTTPState.CLOSED
+            await stream.handle(StreamClosed(stream_id=1))
+
+    send = AsyncMock(side_effect=disconnect)
+    stream.send = send
+    headers = [(b"grpc-status", b"0")]
+    await stream.app_send({"type": "http.response.trailers", "headers": headers})
+    await stream.app_send(None)
+    expected = [call(TrailerHeadersSend(stream_id=1, headers=headers))]
+    if version == "2":
+        expected.append(call(EndBody(stream_id=1)))
+    assert send.await_args_list == [*expected, call(StreamClosed(stream_id=1))]
+    stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
+
+
+@pytest.mark.asyncio
+async def test_zero_copy_and_body_close_once(stream: HTTPStream) -> None:
+    await stream.handle(Request(1, [], "1.1", "GET", b"/", ConnectionState({})))
+    await stream.app_send({"type": "http.response.start", "status": 200, "headers": []})
+    await stream.app_send(
+        {"type": "http.response.body", "body": b"start", "flush": True, "more_body": True}
+    )
+    headers = [(b"x-check", b"ok")]
+    await stream.app_send(
+        {
+            "type": "http.response.zerocopysend",
+            "file": 42,
+            "offset": 3,
+            "count": 7,
+            "headers": headers,
+            "more_body": False,
+        }
+    )
+    await stream.app_send(None)
+    assert stream.send.await_args_list == [
+        call(Response(stream_id=1, headers=[], status_code=200)),
+        call(Body(stream_id=1, data=b"start", flush=True)),
+        call(ZeroCopySend(stream_id=1, file=42, offset=3, count=7)),
+        call(EndBody(stream_id=1, headers=headers)),
+        call(StreamClosed(stream_id=1)),
+    ]
+    stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zero_copy", [True, False])
+async def test_pathsend_close_once(stream: HTTPStream, zero_copy: bool) -> None:
+    await stream.handle(Request(1, [], "1.1", "GET", b"/", ConnectionState({})))
+    stream.scope["extensions"] = {"http.response.zerocopysend": {}} if zero_copy else {}
+    path = Path("tests/assets/config.toml")
+    await stream.app_send({"type": "http.response.start", "status": 200, "headers": []})
+    await stream.app_send({"type": "http.response.pathsend", "path": str(path)})
+    await stream.app_send(None)
+    assert stream.send.await_args_list == [
+        call(Response(stream_id=1, headers=[], status_code=200)),
+        call(ZeroCopySend(stream_id=1, file=ANY))
+        if zero_copy
+        else call(Body(stream_id=1, data=path.read_bytes())),
+        call(EndBody(stream_id=1)),
+        call(StreamClosed(stream_id=1)),
+    ]
+    stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
 
 
 @pytest.mark.asyncio
