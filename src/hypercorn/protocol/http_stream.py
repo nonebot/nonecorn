@@ -279,40 +279,54 @@ class HTTPStream:
                         await self.send(EndBody(stream_id=self.stream_id))
                         await self.send(StreamClosed(stream_id=self.stream_id))
             elif (
+                message["type"] == "http.response.trailers"
+                and self.state == ASGIHTTPState.REQUEST
+                and self.scope["http_version"] in ("2", "3")
+                and self._accepts_trailers()
+            ):
+                # gRPC trailers-only responses end on the initial HEADERS frame.
+                headers = build_and_validate_headers(message.get("headers", []))
+                self.response = {"type": "http.response.start", "status": 200, "headers": headers}
+                self.trailers_expected = message.get("more_trailers", False)
+                self.state = (
+                    ASGIHTTPState.RESPONSE if self.trailers_expected else ASGIHTTPState.CLOSED
+                )
+                await self.send(
+                    Response(
+                        stream_id=self.stream_id,
+                        headers=headers,
+                        status_code=200,
+                        end_stream=not self.trailers_expected,
+                    )
+                )
+                if not self.trailers_expected:
+                    await self.config.log.access(self.scope, self.response, time() - self.start_time)
+                    await self.send(StreamClosed(stream_id=self.stream_id))
+            elif (
                 message["type"] == "http.response.trailers" and self.state == ASGIHTTPState.RESPONSE
             ):
-                headers = message.get("headers", [])
                 more_trailers = message.get("more_trailers", False)
-                for name, value in self.scope["headers"]:
-                    if name == b"te" and value == b"trailers":
-                        headers = build_and_validate_headers(headers)
-                        await self.send(
-                            TrailerHeadersSend(
-                                stream_id=self.stream_id,
-                                headers=headers,
-                                end_stream=not more_trailers,
-                            )
+                if self._accepts_trailers():
+                    await self.send(
+                        TrailerHeadersSend(
+                            stream_id=self.stream_id,
+                            headers=build_and_validate_headers(message.get("headers", [])),
+                            end_stream=not more_trailers,
                         )
-                        break
-                else:
-                    if self.scope["http_version"] == "1.1":
-                        await self.send(
-                            EndBody(
-                                stream_id=self.stream_id,
-                                headers=[],
-                            )
-                        )
+                    )
+                elif self.scope["http_version"] == "1.1":
+                    await self.send(EndBody(stream_id=self.stream_id))
                 if not more_trailers:
                     if self.scope["http_version"] in ("2", "3"):
-                        await self.send(
-                            EndBody(
-                                stream_id=self.stream_id,
-                                headers=[],
-                            )
-                        )
+                        await self.send(EndBody(stream_id=self.stream_id))
                     await self.send(StreamClosed(stream_id=self.stream_id))
             else:
                 raise UnexpectedMessageError(self.state, message["type"])
+
+    def _accepts_trailers(self) -> bool:
+        return any(
+            name == b"te" and value.lower() == b"trailers" for name, value in self.scope["headers"]
+        )
 
     async def _send_error_response(self, status_code: int) -> None:
         await self.send(

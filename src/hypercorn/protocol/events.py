@@ -59,6 +59,7 @@ class Response(Event):
     headers: list[tuple[bytes, bytes]]
     status_code: int
     reason: str = ""
+    end_stream: bool = False
 
 
 @dataclass(frozen=True)

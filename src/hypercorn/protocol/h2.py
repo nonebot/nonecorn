@@ -205,12 +205,17 @@ class H2Protocol:
     async def stream_send(self, event: StreamEvent) -> None:
         try:
             if isinstance(event, (InformationalResponse, Response)):
+                end_stream = isinstance(event, Response) and event.end_stream
                 self.connection.send_headers(
                     event.stream_id,
                     [(b":status", b"%d" % event.status_code)]
                     + event.headers
                     + self.config.response_headers("h2"),
+                    end_stream=end_stream,
                 )
+                if end_stream:
+                    del self.stream_buffers[event.stream_id]
+                    self.priority.remove_stream(event.stream_id)
                 await self._flush()
             elif isinstance(event, (Body, Data)):
                 if event.flush:

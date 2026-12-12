@@ -75,6 +75,7 @@ class H3Protocol:
                 [(b":status", b"%d" % event.status_code)]
                 + event.headers
                 + self.config.response_headers("h3"),
+                end_stream=isinstance(event, Response) and event.end_stream,
             )
             await self.send()
         elif isinstance(event, (Body, Data)):
