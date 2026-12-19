@@ -7,7 +7,7 @@ import os
 import re
 import socket
 import stat
-import sys
+import tomllib
 import types
 import warnings
 from collections.abc import Mapping
@@ -24,11 +24,6 @@ from ssl import (
 from time import time
 from typing import Any
 from wsgiref.handlers import format_date_time
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
 
 from .logging import Logger
 
