@@ -12,7 +12,17 @@ from hypercorn.asyncio.task_group import TaskGroup
 from hypercorn.asyncio.worker_context import WorkerContext
 from hypercorn.config import Config
 from hypercorn.logging import Logger
-from hypercorn.protocol.events import Body, Data, EndBody, EndData, Request, Response, StreamClosed
+from hypercorn.protocol.events import (
+    Body,
+    Data,
+    EndBody,
+    EndData,
+    Request,
+    Response,
+    StreamClosed,
+    TrailerHeadersSend,
+    ZeroCopySend,
+)
 from hypercorn.protocol.ws_stream import (
     ASGIWebsocketState,
     FrameTooLargeError,
@@ -195,7 +205,11 @@ async def test_handle_request(stream: WSStream) -> None:
         "client": None,
         "server": None,
         "subprotocols": [],
-        "extensions": {"websocket.http.response": {}},
+        "extensions": {
+            "websocket.http.response": {},
+            "websocket.http.response.trailers": {},
+            "websocket.multiframe": {},
+        },
         "state": ConnectionState({}),
     }
 
@@ -335,8 +349,89 @@ async def test_send_reject(stream: WSStream) -> None:
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Body(stream_id=1, data=b"Body")),
         call(EndBody(stream_id=1)),
+        call(StreamClosed(stream_id=1)),
     ]
     stream.config._log.access.assert_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trailers", [False, True])
+async def test_rejection_closes_after_last_part(stream: WSStream, trailers: bool) -> None:
+    headers = [
+        (b"connection", b"upgrade"),
+        (b"upgrade", b"websocket"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-key", b"UnQ3lpJAH6j2PslA993iKQ=="),
+    ]
+    await stream.handle(Request(1, headers, "1.1", "GET", b"/", ConnectionState({})))
+    await stream.app_send(
+        {
+            "type": "websocket.http.response.start",
+            "status": 403,
+            "reason": "Denied",
+            "headers": [],
+            "trailers": trailers,
+        }
+    )
+    await stream.app_send(
+        {"type": "websocket.http.response.body", "body": b"first", "more_body": True}
+    )
+    assert not stream.idle
+    await stream.app_send(
+        {"type": "websocket.http.response.zerocopysend", "file": 42, "offset": 3, "count": 7}
+    )
+    expected = [
+        call(Response(stream_id=1, headers=[], status_code=403, reason="Denied")),
+        call(Body(stream_id=1, data=b"first")),
+        call(ZeroCopySend(stream_id=1, file=42, offset=3, count=7)),
+    ]
+    if trailers:
+        await stream.app_send(
+            {
+                "type": "websocket.http.response.trailers",
+                "headers": [(b"x-a", b"1")],
+                "more_trailers": True,
+            }
+        )
+        assert not stream.idle
+        assert stream.send.await_args_list == expected
+        await stream.app_send(
+            {"type": "websocket.http.response.trailers", "headers": [(b"x-b", b"2")]}
+        )
+        expected.append(call(TrailerHeadersSend(1, [(b"x-a", b"1"), (b"x-b", b"2")])))
+    else:
+        expected.append(call(EndBody(stream_id=1)))
+    await stream.app_send(None)
+    assert stream.state == ASGIWebsocketState.HTTPCLOSED
+    assert stream.send.await_args_list == [*expected, call(StreamClosed(stream_id=1))]
+    stream.config.log.access.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fragmented_message_with_control_frames(stream: WSStream) -> None:
+    await stream.handle(
+        Request(1, [(b"sec-websocket-version", b"13")], "2", "GET", b"/", ConnectionState({}))
+    )
+    await stream.app_send(cast(WebsocketAcceptEvent, {"type": "websocket.accept"}))
+    await stream.app_send(
+        {"type": "websocket.send", "text": "a", "bytes": None, "message_finished": False}
+    )
+    await stream.app_send({"type": "websocket.ping", "data": b"p"})
+    await stream.app_send({"type": "websocket.pong", "data": b"q"})
+    await stream.app_send({"type": "websocket.send", "text": "b", "bytes": None})
+    await stream.app_send({"type": "websocket.close", "code": 1000, "reason": None})
+    await stream.app_send(None)
+    assert stream.send.await_args_list == [
+        call(Response(stream_id=1, headers=[], status_code=200)),
+        call(Data(1, b"\x01\x01a")),
+        call(Data(1, b"\x89\x01p")),
+        call(Data(1, b"\x8a\x01q")),
+        call(Data(1, b"\x80\x01b")),
+        call(Data(1, b"\x88\x02\x03\xe8")),
+        call(EndData(stream_id=1)),
+        call(StreamClosed(stream_id=1)),
+    ]
+    stream.config.log.access.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -438,6 +533,7 @@ async def test_send_connection(stream: WSStream) -> None:
         call(Data(stream_id=1, data=b"\x81\x05hello")),
         call(Data(stream_id=1, data=b"\x88\x02\x03\xe8")),
         call(EndData(stream_id=1)),
+        call(StreamClosed(stream_id=1)),
     ]
 
 

@@ -37,12 +37,12 @@ from ..config import Config
 from ..typing import (
     AppWrapper,
     ASGISendEvent,
-    HTTPResponseTrailersEvent,
-    HTTPZeroCopySendEvent,
     TaskGroup,
     WebsocketAcceptEvent,
     WebsocketResponseBodyEvent,
     WebsocketResponseStartEvent,
+    WebsocketResponseTrailersEvent,
+    WebsocketResponseZeroCopySendEvent,
     WebsocketScope,
     WorkerContext,
 )
@@ -195,6 +195,7 @@ class WSStream:
         self.buffer = WebsocketBuffer(config.websocket_max_message_size)
         self.client = client
         self.closed = False
+        self._stream_closed_sent = False
         self.config = config
         self.context = context
         self.task_group = task_group
@@ -212,6 +213,7 @@ class WSStream:
         self.connection: Connection
         self.handshake: Handshake
         self.trailers_expected: bool = False
+        self._trailer_headers: list[tuple[bytes, bytes]] = []
 
     @property
     def idle(self) -> bool:
@@ -282,14 +284,13 @@ class WSStream:
 
         if message is None:  # ASGI App has finished sending messages
             # Cleanup if required
+            if self._stream_closed_sent:
+                return
             if self.state == ASGIWebsocketState.HANDSHAKE:
                 await self._send_error_response(500)
-                await self.config.log.access(
-                    self.scope, {"status": 500, "headers": []}, time() - self.start_time
-                )
             elif self.state == ASGIWebsocketState.CONNECTED:
                 await self._send_wsproto_event(CloseConnection(code=CloseReason.INTERNAL_ERROR))
-            await self.send(StreamClosed(stream_id=self.stream_id))
+            await self._send_closed()
         else:
             if message["type"] == "websocket.accept" and self.state == ASGIWebsocketState.HANDSHAKE:
                 await self._accept(message)
@@ -299,21 +300,12 @@ class WSStream:
             ):
                 self.response = message
                 self.trailers_expected = message.get("trailers", False)
-            elif message["type"] == "websocket.http.response.body" and self.state in {
-                ASGIWebsocketState.HANDSHAKE,
-                ASGIWebsocketState.RESPONSE,
-            }:
+            elif message["type"] in {
+                "websocket.http.response.body",
+                "websocket.http.response.zerocopysend",
+                "websocket.http.response.trailers",
+            } and self.state in {ASGIWebsocketState.HANDSHAKE, ASGIWebsocketState.RESPONSE}:
                 await self._send_rejection(message)
-            elif message["type"] == "websocket.http.response.zerocopysend" and self.state in {
-                ASGIWebsocketState.HANDSHAKE,
-                ASGIWebsocketState.RESPONSE,
-            }:
-                await self._send_rejection_zerocopy(message)
-            elif message["type"] == "websocket.http.response.trailers" and self.state in {
-                ASGIWebsocketState.HANDSHAKE,
-                ASGIWebsocketState.RESPONSE,
-            }:
-                await self._send_rejection_trailer(message)
             elif message["type"] == "websocket.send" and self.state == ASGIWebsocketState.CONNECTED:
                 event: WSProtoEvent
                 if message.get("bytes") is not None:
@@ -333,6 +325,7 @@ class WSStream:
             ):
                 self.state = ASGIWebsocketState.HTTPCLOSED
                 await self._send_error_response(403)
+                await self._send_closed()
             elif message["type"] == "websocket.close":
                 self.state = ASGIWebsocketState.CLOSED
                 await self._send_wsproto_event(
@@ -341,7 +334,7 @@ class WSStream:
                         reason=message.get("reason"),
                     )
                 )
-                await self.send(EndData(stream_id=self.stream_id))
+                await self._send_closed(EndData(stream_id=self.stream_id))
             elif message["type"] == "websocket.ping" and self.state == ASGIWebsocketState.CONNECTED:
                 await self._send_wsproto_event(Ping(payload=message.get("data", b"")))
             elif message["type"] == "websocket.pong" and self.state == ASGIWebsocketState.CONNECTED:
@@ -374,7 +367,21 @@ class WSStream:
             elif isinstance(event, CloseConnection):
                 if self.connection.state == ConnectionState.REMOTE_CLOSING:
                     await self._send_wsproto_event(event.response())
-                await self.send(StreamClosed(stream_id=self.stream_id))
+                await self._send_closed()
+
+    async def _send_closed(self, *events: Event) -> None:
+        # The protocol may deliver its StreamClosed callback later, or during send().
+        if self.closed or self._stream_closed_sent:
+            return
+        self._stream_closed_sent = True
+        rejection = self.state == ASGIWebsocketState.RESPONSE
+        if rejection:
+            self.state = ASGIWebsocketState.HTTPCLOSED
+        for event in events:
+            await self.send(event)
+        if rejection:
+            await self.config.log.access(self.scope, self.response, time() - self.start_time)
+        await self.send(StreamClosed(stream_id=self.stream_id))
 
     async def _send_error_response(self, status_code: int) -> None:
         await self.send(
@@ -416,8 +423,12 @@ class WSStream:
         if self.config.websocket_ping_interval is not None:
             self.task_group.spawn(self._send_pings)
 
-    async def _send_rejection(self, message: WebsocketResponseBodyEvent) -> None:
-        body_suppressed = suppress_body("GET", self.response["status"])
+    async def _send_rejection(
+        self,
+        message: WebsocketResponseBodyEvent
+        | WebsocketResponseZeroCopySendEvent
+        | WebsocketResponseTrailersEvent,
+    ) -> None:
         if self.state == ASGIWebsocketState.HANDSHAKE:
             headers = build_and_validate_headers(self.response["headers"])
             reason = self.response.get("reason", "")
@@ -430,61 +441,34 @@ class WSStream:
                 )
             )
             self.state = ASGIWebsocketState.RESPONSE
-        if not body_suppressed:
-            await self.send(Body(stream_id=self.stream_id, data=bytes(message.get("body", b""))))
-        if not message.get("more_body", False) and not self.trailers_expected:
-            self.state = ASGIWebsocketState.HTTPCLOSED
-            await self.send(EndBody(stream_id=self.stream_id))
-            await self.config.log.access(self.scope, self.response, time() - self.start_time)
-
-    async def _send_rejection_zerocopy(self, message: HTTPZeroCopySendEvent) -> None:
-        body_suppressed = suppress_body("GET", self.response["status"])
-        if self.state == ASGIWebsocketState.HANDSHAKE:
-            headers = build_and_validate_headers(self.response["headers"])
-            reason = self.response.get("reason", "")
-            await self.send(
-                Response(
-                    stream_id=self.stream_id,
-                    status_code=int(self.response["status"]),
-                    headers=headers,
-                    reason=reason,
-                )
-            )
-            self.state = ASGIWebsocketState.RESPONSE
-        if not body_suppressed:
-            await self.send(
-                ZeroCopySend(
-                    stream_id=self.stream_id,
-                    file=message.get("file"),
-                    offset=message.get("offset"),
-                    count=message.get("count"),
-                )
-            )
-        if not message.get("more_body", False) and not self.trailers_expected:
-            self.state = ASGIWebsocketState.HTTPCLOSED
-            await self.send(EndBody(stream_id=self.stream_id))
-            await self.config.log.access(self.scope, self.response, time() - self.start_time)
-
-    async def _send_rejection_trailer(self, message: HTTPResponseTrailersEvent) -> None:
-        headers = message.get("headers", [])
-        more_trailers = message.get("more_trailers", False)
-        await self.send(
-            TrailerHeadersSend(
-                stream_id=self.stream_id, headers=headers, end_stream=not more_trailers
-            )
-        )
-        if not more_trailers:
-            self.state = ASGIWebsocketState.HTTPCLOSED
+        if message["type"] == "websocket.http.response.trailers":
+            # Both h11 and h2 require a single final block of trailers.
+            self._trailer_headers.extend(build_and_validate_headers(message.get("headers", [])))
+            if message.get("more_trailers", False):
+                return
+            trailers = TrailerHeadersSend(stream_id=self.stream_id, headers=self._trailer_headers)
             if self.scope["http_version"] == "2":
+                await self._send_closed(trailers, EndBody(stream_id=self.stream_id))
+            else:
+                await self._send_closed(trailers)
+            return
+
+        if not suppress_body("GET", self.response["status"]):
+            if message["type"] == "websocket.http.response.zerocopysend":
                 await self.send(
-                    EndBody(
+                    ZeroCopySend(
                         stream_id=self.stream_id,
-                        headers=[],
+                        file=message["file"],
+                        offset=message.get("offset"),
+                        count=message.get("count"),
                     )
                 )
-            await self.config.log.access(self.scope, self.response, time() - self.start_time)
+            else:
+                await self.send(Body(stream_id=self.stream_id, data=bytes(message.get("body", b""))))
+        if not message.get("more_body", False) and not self.trailers_expected:
+            await self._send_closed(EndBody(stream_id=self.stream_id))
 
     async def _send_pings(self) -> None:
-        while not self.closed:
+        while not self.closed and not self._stream_closed_sent:
             await self._send_wsproto_event(Ping())
             await self.context.sleep(self.config.websocket_ping_interval)

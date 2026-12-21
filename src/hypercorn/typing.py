@@ -145,18 +145,40 @@ class WebsocketSendEvent(TypedDict):
     type: Literal["websocket.send"]
     bytes: bytes | None
     text: str | None
+    message_finished: NotRequired[bool]
+
+
+class WebsocketControlEvent(TypedDict):
+    type: Literal["websocket.ping", "websocket.pong"]
+    data: NotRequired[bytes]
 
 
 class WebsocketResponseStartEvent(TypedDict):
     type: Literal["websocket.http.response.start"]
     status: int
     headers: Iterable[tuple[bytes, bytes]]
+    reason: NotRequired[str]
+    trailers: NotRequired[bool]
 
 
 class WebsocketResponseBodyEvent(TypedDict):
     type: Literal["websocket.http.response.body"]
     body: bytes
     more_body: bool
+
+
+class WebsocketResponseZeroCopySendEvent(TypedDict):
+    type: Literal["websocket.http.response.zerocopysend"]
+    file: int
+    offset: NotRequired[int | None]
+    count: NotRequired[int | None]
+    more_body: NotRequired[bool]
+
+
+class WebsocketResponseTrailersEvent(TypedDict):
+    type: Literal["websocket.http.response.trailers"]
+    headers: Iterable[tuple[bytes, bytes]]
+    more_trailers: NotRequired[bool]
 
 
 class WebsocketDisconnectEvent(TypedDict):
@@ -201,6 +223,7 @@ ASGIReceiveEvent = (
     | HTTPDisconnectEvent
     | WebsocketConnectEvent
     | WebsocketReceiveEvent
+    | WebsocketControlEvent
     | WebsocketDisconnectEvent
     | LifespanStartupEvent
     | LifespanShutdownEvent
@@ -217,8 +240,11 @@ ASGISendEvent = (
     | HTTPDisconnectEvent
     | WebsocketAcceptEvent
     | WebsocketSendEvent
+    | WebsocketControlEvent
     | WebsocketResponseStartEvent
     | WebsocketResponseBodyEvent
+    | WebsocketResponseZeroCopySendEvent
+    | WebsocketResponseTrailersEvent
     | WebsocketCloseEvent
     | LifespanStartupCompleteEvent
     | LifespanStartupFailedEvent
