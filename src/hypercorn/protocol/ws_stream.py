@@ -353,9 +353,11 @@ class WSStream:
                 try:
                     self.buffer.extend(event)
                 except FrameTooLargeError:
+                    self.buffer.clear()
                     await self._send_wsproto_event(
                         CloseConnection(code=CloseReason.MESSAGE_TOO_BIG)
                     )
+                    await self.send(StreamClosed(stream_id=self.stream_id))
                     break
 
                 if event.message_finished:
