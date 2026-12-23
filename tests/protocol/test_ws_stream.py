@@ -38,7 +38,7 @@ from hypercorn.typing import (
     WebsocketResponseStartEvent,
     WebsocketSendEvent,
 )
-from hypercorn.utils import UnexpectedMessageError
+from hypercorn.utils import ClientDisconnectedError, UnexpectedMessageError
 
 
 def test_buffer() -> None:
@@ -194,7 +194,7 @@ async def test_handle_request(stream: WSStream) -> None:
     scope = stream.task_group.spawn_app.call_args[0][2]  # type: ignore
     assert scope == {
         "type": "websocket",
-        "asgi": {"spec_version": "2.3", "version": "3.0"},
+        "asgi": {"spec_version": "2.4", "version": "3.0"},
         "scheme": "ws",
         "http_version": "2",
         "path": "/",
@@ -641,7 +641,17 @@ async def test_closure(stream: WSStream) -> None:
 
 
 @pytest.mark.asyncio
-async def test_closed_app_send_noop(stream: WSStream) -> None:
-    stream.closed = True
-    await stream.app_send(cast(WebsocketAcceptEvent, {"type": "websocket.accept"}))
+@pytest.mark.parametrize("state", [ASGIWebsocketState.HANDSHAKE, ASGIWebsocketState.CONNECTED])
+async def test_cleanup_after_disconnect(stream: WSStream, state: ASGIWebsocketState) -> None:
+    stream.state = state
+    await stream.handle(StreamClosed(stream_id=1))
+    await stream.app_send(None)
     stream.send.assert_not_called()  # type: ignore
+    stream.config.log.access.assert_not_called()  # type: ignore
+
+
+@pytest.mark.asyncio
+async def test_closed_app_send_raises(stream: WSStream) -> None:
+    stream.closed = True
+    with pytest.raises(ClientDisconnectedError):
+        await stream.app_send(cast(WebsocketAcceptEvent, {"type": "websocket.accept"}))

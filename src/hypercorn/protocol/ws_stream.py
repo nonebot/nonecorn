@@ -48,6 +48,7 @@ from ..typing import (
 )
 from ..utils import (
     build_and_validate_headers,
+    ClientDisconnectedError,
     split_list_header,
     suppress_body,
     UnexpectedMessageError,
@@ -233,7 +234,7 @@ class WSStream:
             path, _, query_string = event.raw_path.partition(b"?")
             self.scope = {
                 "type": "websocket",
-                "asgi": {"spec_version": "2.3", "version": "3.0"},
+                "asgi": {"spec_version": "2.4", "version": "3.0"},
                 "scheme": self.scheme,
                 "http_version": event.http_version,
                 "path": unquote(path.decode("ascii")),
@@ -283,19 +284,16 @@ class WSStream:
                 await self.app_put({"type": "websocket.disconnect", "code": code})
 
     async def app_send(self, message: ASGISendEvent | None) -> None:
-        if self.closed:
-            # Allow app to finish after close
-            return
-
         if message is None:  # ASGI App has finished sending messages
-            # Cleanup if required
-            if self._stream_closed_sent:
+            if self.closed or self._stream_closed_sent:
                 return
             if self.state == ASGIWebsocketState.HANDSHAKE:
                 await self._send_error_response(500)
             elif self.state == ASGIWebsocketState.CONNECTED:
                 await self._send_wsproto_event(CloseConnection(code=CloseReason.INTERNAL_ERROR))
             await self._send_closed()
+        elif self.closed:
+            raise ClientDisconnectedError()
         else:
             if message["type"] == "websocket.accept" and self.state == ASGIWebsocketState.HANDSHAKE:
                 await self._accept(message)

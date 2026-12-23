@@ -35,6 +35,10 @@ class NoAppError(Exception):
     pass
 
 
+class ClientDisconnectedError(OSError):
+    pass
+
+
 class LifespanTimeoutError(Exception):
     def __init__(self, stage: str) -> None:
         super().__init__(
