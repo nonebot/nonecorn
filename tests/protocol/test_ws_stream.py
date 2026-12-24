@@ -117,7 +117,7 @@ def test_buffer_mixed_types(data: list) -> None:
 def test_handshake_validity(
     headers: list[tuple[bytes, bytes]], http_version: str, valid: bool
 ) -> None:
-    handshake = Handshake(headers, http_version)
+    handshake = Handshake(headers, http_version, enable_per_message_deflate=True)
     assert handshake.is_valid() is valid
 
 
@@ -130,6 +130,7 @@ def test_handshake_accept_http1() -> None:
             (b"sec-websocket-key", b"UnQ3lpJAH6j2PslA993iKQ=="),
         ],
         "1.1",
+        enable_per_message_deflate=True,
     )
     status_code, headers, _ = handshake.accept(None, [])
     assert status_code == 101
@@ -141,7 +142,7 @@ def test_handshake_accept_http1() -> None:
 
 
 def test_handshake_accept_http2() -> None:
-    handshake = Handshake([(b"sec-websocket-version", b"13")], "2")
+    handshake = Handshake([(b"sec-websocket-version", b"13")], "2", enable_per_message_deflate=True)
     status_code, headers, _ = handshake.accept(None, [])
     assert status_code == 200
     assert headers == []
@@ -156,6 +157,7 @@ def test_handshake_accept_additional_headers() -> None:
             (b"sec-websocket-key", b"UnQ3lpJAH6j2PslA993iKQ=="),
         ],
         "1.1",
+        enable_per_message_deflate=True,
     )
     status_code, headers, _ = handshake.accept(None, [(b"additional", b"header")])
     assert status_code == 101
