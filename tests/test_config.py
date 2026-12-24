@@ -13,6 +13,8 @@ from _pytest.monkeypatch import MonkeyPatch
 import hypercorn.config
 from hypercorn.config import Config
 
+ADDRESS_OPTION = socket.SO_EXCLUSIVEADDRUSE if sys.platform == "win32" else socket.SO_REUSEADDR
+
 access_log_format = "bob"
 h11_max_incomplete_size = 4
 
@@ -117,22 +119,23 @@ def test_create_sockets_ip(
     sockets = config.create_sockets()
     sock = sockets.insecure_sockets[0]
     mock_socket.assert_called_with(expected_family, socket.SOCK_STREAM)
-    sock.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # type: ignore
+    sock.setsockopt.assert_called_with(socket.SOL_SOCKET, ADDRESS_OPTION, 1)  # type: ignore
     sock.bind.assert_called_with(expected_binding)  # type: ignore
     sock.setblocking.assert_called_with(False)  # type: ignore
     sock.set_inheritable.assert_called_with(True)  # type: ignore
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets unavailable")
 def test_create_sockets_unix(monkeypatch: MonkeyPatch) -> None:
     mock_socket = Mock()
     monkeypatch.setattr(socket, "socket", mock_socket)
-    monkeypatch.setattr(os, "chown", Mock())
+    monkeypatch.setattr(os, "chown", Mock(), raising=False)
     config = Config()
     config.bind = ["unix:/tmp/hypercorn.sock"]
     sockets = config.create_sockets()
     sock = sockets.insecure_sockets[0]
     mock_socket.assert_called_with(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # type: ignore
+    sock.setsockopt.assert_called_with(socket.SOL_SOCKET, ADDRESS_OPTION, 1)  # type: ignore
     sock.bind.assert_called_with("/tmp/hypercorn.sock")  # type: ignore
     sock.setblocking.assert_called_with(False)  # type: ignore
     sock.set_inheritable.assert_called_with(True)  # type: ignore
@@ -151,7 +154,7 @@ def test_create_sockets_fd(monkeypatch: MonkeyPatch) -> None:
     sock = sockets.insecure_sockets[0]
     mock_sock_class.assert_called_with(fileno=2)
     sock.getsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_TYPE)  # type: ignore
-    sock.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # type: ignore
+    sock.setsockopt.assert_called_with(socket.SOL_SOCKET, ADDRESS_OPTION, 1)  # type: ignore
     sock.setblocking.assert_called_with(False)  # type: ignore
     sock.set_inheritable.assert_called_with(True)  # type: ignore
 
@@ -159,9 +162,9 @@ def test_create_sockets_fd(monkeypatch: MonkeyPatch) -> None:
 def test_create_sockets_multiple(monkeypatch: MonkeyPatch) -> None:
     mock_socket = Mock()
     monkeypatch.setattr(socket, "socket", mock_socket)
-    monkeypatch.setattr(os, "chown", Mock())
     config = Config()
-    config.bind = ["127.0.0.1", "unix:/tmp/hypercorn.sock"]
+    second_bind = "unix:/tmp/hypercorn.sock" if hasattr(socket, "AF_UNIX") else "[::]"
+    config.bind = ["127.0.0.1", second_bind]
     sockets = config.create_sockets()
     assert len(sockets.insecure_sockets) == 2
 
