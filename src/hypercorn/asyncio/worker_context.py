@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 
 from ..typing import Event, SingleTask, TaskGroup
+from ..utils import can_sendfile
 
 
 class AsyncioSingleTask:
@@ -60,6 +61,10 @@ class WorkerContext:
         self.requests = 0
         self.terminate = self.event_class()
         self.terminated = self.event_class()
+
+    @staticmethod
+    def can_sendfile(ssl: bool) -> bool:
+        return can_sendfile(asyncio.get_running_loop(), ssl)
 
     async def mark_request(self) -> None:
         if self.max_requests is None:

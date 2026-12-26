@@ -4,6 +4,7 @@ import importlib
 import importlib.util
 import logging
 import os
+import re
 import socket
 import stat
 import sys
@@ -70,6 +71,7 @@ class Config:
     backlog = 100
     ca_certs: str | None = None
     certfile: str | None = None
+    cert_pem: str | None = None
     ciphers: str = "ECDHE+AESGCM"
     daemon = True
     debug = False
@@ -169,6 +171,7 @@ class Config:
         self._root_path = value.rstrip("/")
 
     def create_ssl_context(self) -> SSLContext | None:
+        self.cert_pem = None
         if not self.ssl_enabled:
             return None
 
@@ -184,6 +187,13 @@ class Config:
                 keyfile=self.keyfile,
                 password=self.keyfile_password,
             )
+            # A combined PEM file may also contain the private key. Only expose certificates.
+            with open(self.certfile, encoding="ascii", errors="replace") as file:
+                certificates = re.findall(
+                    r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\n?",
+                    file.read(),
+                )
+            self.cert_pem = "".join(certificates) or None
 
         if self.ca_certs is not None:
             if isinstance(self.ca_certs, (str, os.PathLike)):
@@ -340,9 +350,6 @@ class Config:
                 setattr(config, key, value)
             except AttributeError:
                 pass
-        if config.certfile is not None:
-            with open(config.certfile) as file:
-                config.cert_pem = file.read()
         return config
 
     @classmethod

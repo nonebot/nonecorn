@@ -66,6 +66,10 @@ class WorkerContext:
         self.terminate = self.event_class()
         self.terminated = self.event_class()
 
+    @staticmethod
+    def can_sendfile(ssl: bool) -> bool:
+        return False
+
     async def mark_request(self) -> None:
         if self.max_requests is None:
             return

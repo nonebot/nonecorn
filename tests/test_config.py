@@ -4,6 +4,7 @@ import os
 import socket
 import ssl
 import sys
+from pathlib import Path
 from unittest.mock import Mock, NonCallableMock
 
 import pytest
@@ -51,7 +52,9 @@ def test_config_from_toml() -> None:
 def test_create_ssl_context() -> None:
     path = os.path.join(os.path.dirname(__file__), "assets/config_ssl.py")
     config = Config.from_pyfile(path)
+    assert config.cert_pem is None
     context = config.create_ssl_context()
+    assert config.cert_pem == Path(config.certfile).read_text(encoding="ascii")
 
     # NOTE: In earlier versions of python context.options is equal to <Options.OP_NO_COMPRESSION: 0>
     #       hence the ANDing context.options with the specified ssl options results in
@@ -70,6 +73,26 @@ def test_create_ssl_context() -> None:
         )
         == context.options
     )
+
+
+def test_ssl_context_uses_final_certfile() -> None:
+    config = Config.from_mapping(certfile="overridden.pem")
+    config.certfile = "tests/assets/cert.pem"
+    config.keyfile = "tests/assets/key.pem"
+    config.create_ssl_context()
+    assert config.cert_pem == Path(config.certfile).read_text(encoding="ascii")
+
+
+def test_ssl_context_excludes_private_key(tmp_path: Path) -> None:
+    config = Config()
+    assert config.cert_pem is None
+    cert = Path("tests/assets/cert.pem").read_text(encoding="ascii")
+    key = Path("tests/assets/key.pem").read_text(encoding="ascii")
+    combined = tmp_path / "combined.pem"
+    combined.write_text(cert + key, encoding="ascii")
+    config.certfile = config.keyfile = str(combined)
+    config.create_ssl_context()
+    assert config.cert_pem == cert
 
 
 @pytest.mark.parametrize(

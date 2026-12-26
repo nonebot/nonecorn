@@ -315,6 +315,10 @@ class WorkerContext(Protocol):
     terminate: Event
     terminated: Event
 
+    @staticmethod
+    def can_sendfile(ssl: bool) -> bool:
+        pass
+
     async def mark_request(self) -> None:
         pass
 

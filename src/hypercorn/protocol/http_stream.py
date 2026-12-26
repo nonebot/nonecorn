@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from enum import auto, Enum
@@ -29,7 +28,6 @@ from ..typing import (
 )
 from ..utils import (
     build_and_validate_headers,
-    can_sendfile,
     suppress_body,
     UnexpectedMessageError,
     valid_server_name,
@@ -109,10 +107,7 @@ class HTTPStream:
             self.scope["extensions"]["http.response.pathsend"] = {}
             if event.http_version in PUSH_VERSIONS:
                 self.scope["extensions"]["http.response.push"] = {}
-            if (
-                can_sendfile(asyncio.get_running_loop(), self.scheme == "https")
-                and event.http_version not in PUSH_VERSIONS
-            ):
+            elif self.context.can_sendfile(self.scheme == "https"):
                 self.scope["extensions"]["http.response.zerocopysend"] = {}
             if self.scheme == "https" and self.tls:
                 self.scope["extensions"]["tls"] = self.tls

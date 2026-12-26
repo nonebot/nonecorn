@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from enum import auto, Enum
 from io import BytesIO, StringIO
@@ -49,7 +48,6 @@ from ..typing import (
 )
 from ..utils import (
     build_and_validate_headers,
-    can_sendfile,
     suppress_body,
     UnexpectedMessageError,
     valid_server_name,
@@ -246,10 +244,7 @@ class WSStream:
                     "websocket.http.response.trailers": {},
                 },
             }
-            if (
-                can_sendfile(asyncio.get_running_loop(), self.scheme == "wss")
-                and event.http_version == "1.1"
-            ):
+            if event.http_version == "1.1" and self.context.can_sendfile(self.scheme == "wss"):
                 self.scope["extensions"]["websocket.http.response.zerocopysend"] = {}
             if self.scheme == "wss" and self.tls:
                 self.scope["extensions"]["tls"] = self.tls
