@@ -23,7 +23,7 @@ license = {text = "MIT"}
 readme = "README.rst"
 dependencies = [
     "h11",
-    "h2 >= 4.3.0",
+    "h2 >= 4.4.1",
     "priority",
     "wsproto >= 0.14.0"
 ]
@@ -105,9 +105,9 @@ strict_optional = true
 warn_return_any = true
 
 [tool.pytest.ini_options]
-addopts = "--no-cov-on-fail --showlocals --strict-markers"
+addopts = "--showlocals --strict-markers"
 asyncio_mode = "strict"
-asyncio_default_fixture_loop_scope = "fixture-scope"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [build-system]

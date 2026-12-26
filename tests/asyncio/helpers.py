@@ -1,13 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import Mock
 
-from ..helpers import MockSocket
-
-
-class MockSSLObject:
-    def selected_alpn_protocol(self) -> str:
-        return "h2"
+from ..helpers import MockSocket, MockSSLObject
 
 
 class MemoryReader:
@@ -35,11 +31,13 @@ class MemoryWriter:
         self.is_closed = False
         self.data: asyncio.Queue = asyncio.Queue()
         self.http2 = http2
+        self.transport = Mock(spec=asyncio.Transport)
+        self.transport.get_extra_info.side_effect = self.get_extra_info
 
     def get_extra_info(self, name: str) -> MockSocket | MockSSLObject | None:
         if name == "socket":
             return MockSocket()
-        elif self.http2 and name == "ssl_object":
+        elif self.http2 and name in {"ssl_object", "sslcontext"}:
             return MockSSLObject()
         else:
             return None

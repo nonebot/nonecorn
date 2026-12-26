@@ -11,6 +11,14 @@ from hypercorn.typing import ASGIReceiveCallable, ASGISendCallable, Scope, WWWSc
 SANITY_BODY = b"Hello Hypercorn"
 
 
+class MockSSLObject:
+    def getpeercert(self) -> None:
+        return None
+
+    def selected_alpn_protocol(self) -> str:
+        return "h2"
+
+
 class MockSocket:
     family = AF_INET
 

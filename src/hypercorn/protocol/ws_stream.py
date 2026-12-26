@@ -465,10 +465,7 @@ class WSStream:
             if message.get("more_trailers", False):
                 return
             trailers = TrailerHeadersSend(stream_id=self.stream_id, headers=self._trailer_headers)
-            if self.scope["http_version"] == "2":
-                await self._send_closed(trailers, EndBody(stream_id=self.stream_id))
-            else:
-                await self._send_closed(trailers)
+            await self._send_closed(trailers)
             return
 
         if not suppress_body("GET", self.response["status"]):

@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, call, Mock
+from unittest.mock import AsyncMock, call, Mock, patch
 
 import pytest
 from h2.connection import H2Connection
-from h2.events import ConnectionTerminated, StreamReset
+from h2.events import ConnectionTerminated, DataReceived, StreamEnded, StreamReset, TrailersReceived
+from h2.settings import SettingCodes
 
 from hypercorn.asyncio.worker_context import EventWrapper, WorkerContext
 from hypercorn.config import Config
-from hypercorn.events import Closed, RawData
-from hypercorn.protocol.events import EndBody, Response, StreamClosed
+from hypercorn.events import Closed, Event, RawData
+from hypercorn.protocol.events import Body, EndBody, Response, StreamClosed, TrailerHeadersSend
 from hypercorn.protocol.h2 import BUFFER_HIGH_WATER, BufferCompleteError, H2Protocol, StreamBuffer
 from hypercorn.typing import ConnectionState
 
@@ -143,6 +144,90 @@ async def test_protocol_keep_alive_max_requests() -> None:
     protocol.send.assert_awaited()  # type: ignore
     events = client.receive_data(protocol.send.call_args_list[1].args[0].data)  # type: ignore
     assert isinstance(events[-1], ConnectionTerminated)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["inline", "trailers", "reset", "disconnect"])
+async def test_trailers_wait_for_flow_control(mode: str) -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    client.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: 3})
+    client.send_headers(
+        1,
+        [
+            (":method", "POST"),
+            (":path", "/"),
+            (":authority", "hypercorn"),
+            (":scheme", "https"),
+            ("te", "trailers"),
+        ],
+        end_stream=True,
+    )
+    received: list[DataReceived | TrailersReceived | StreamEnded] = []
+    first_chunk = asyncio.Event()
+
+    async def send(event: Event) -> None:
+        if isinstance(event, RawData):
+            for frame in client.receive_data(event.data):
+                if isinstance(frame, (DataReceived, TrailersReceived, StreamEnded)):
+                    received.append(frame)
+                if isinstance(frame, DataReceived):
+                    first_chunk.set()
+
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        AsyncMock(),
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        send,
+    )
+    await protocol.handle(RawData(data=client.data_to_send()))
+    await protocol.stream_send(Response(1, [(b"content-type", b"application/grpc")], 200))
+    await protocol.stream_send(Body(1, b"abcdef"))
+    headers = [(b"grpc-status", b"0")]
+    final = EndBody(1, headers) if mode == "inline" else TrailerHeadersSend(1, headers)
+    with patch.object(
+        protocol.connection, "end_stream", wraps=protocol.connection.end_stream
+    ) as end:
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            finish = tasks.create_task(protocol.stream_send(final))
+            sender = tasks.create_task(protocol.send_task())
+            await first_chunk.wait()
+            assert len(received) == 1
+            assert isinstance(received[0], DataReceived)
+            assert received[0].data == b"abc"
+            assert not finish.done()
+            if mode == "disconnect":
+                await protocol.handle(Closed())
+            else:
+                if mode == "reset":
+                    client.reset_stream(1)
+                else:
+                    client.increment_flow_control_window(3, stream_id=1)
+                await protocol.handle(RawData(data=client.data_to_send()))
+            await finish
+            sender.cancel()
+        end.assert_not_called()
+
+    assert 1 not in protocol.stream_buffers
+    if mode in ("reset", "disconnect"):
+        assert len(received) == 1
+        return
+    assert [type(frame) for frame in received] == [
+        DataReceived,
+        DataReceived,
+        TrailersReceived,
+        StreamEnded,
+    ]
+    assert isinstance(received[1], DataReceived)
+    assert received[1].data == b"def"
+    assert isinstance(received[2], TrailersReceived)
+    assert received[2].headers == headers
+    assert received[2].stream_ended is received[3]
 
 
 @pytest.mark.asyncio

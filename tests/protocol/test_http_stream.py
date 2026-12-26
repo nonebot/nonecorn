@@ -272,7 +272,6 @@ async def test_send_trailers(stream: HTTPStream, te: bytes) -> None:
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Body(stream_id=1, data=b"Body")),
         call(TrailerHeadersSend(stream_id=1, headers=[(b"X", b"V")])),
-        call(EndBody(stream_id=1)),
         call(StreamClosed(stream_id=1)),
     ]
 
@@ -349,11 +348,54 @@ async def test_close_during_final_trailers(stream: HTTPStream, version: str) -> 
     headers = [(b"grpc-status", b"0")]
     await stream.app_send({"type": "http.response.trailers", "headers": headers})
     await stream.app_send(None)
-    expected = [call(TrailerHeadersSend(stream_id=1, headers=headers))]
-    if version == "2":
-        expected.append(call(EndBody(stream_id=1)))
-    assert send.await_args_list == [*expected, call(StreamClosed(stream_id=1))]
+    assert send.await_args_list == [
+        call(TrailerHeadersSend(stream_id=1, headers=headers)),
+        call(StreamClosed(stream_id=1)),
+    ]
     stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["1.1", "2", "3"])
+async def test_split_trailers(stream: HTTPStream, version: str) -> None:
+    await stream.handle(
+        Request(1, [(b"te", b"trailers")], version, "POST", b"/", ConnectionState({}))
+    )
+    await stream.app_send(
+        {"type": "http.response.start", "status": 200, "headers": [], "trailers": True}
+    )
+    await stream.app_send({"type": "http.response.body", "body": b"", "more_body": False})
+    first = [(b"x-tag", b"one")]
+    last = [(b"x-tag", b"two"), (b"grpc-status", b"0")]
+    await stream.app_send(
+        {"type": "http.response.trailers", "headers": first, "more_trailers": True}
+    )
+    stream.send.assert_awaited_once_with(Response(1, [], 200))
+    await stream.app_send({"type": "http.response.trailers", "headers": last})
+    assert stream.send.await_args_list == [
+        call(Response(1, [], 200)),
+        call(TrailerHeadersSend(1, first + last)),
+        call(StreamClosed(1)),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2", "3"])
+async def test_split_trailers_only(stream: HTTPStream, version: str) -> None:
+    await stream.handle(
+        Request(1, [(b"te", b"trailers")], version, "POST", b"/", ConnectionState({}))
+    )
+    first = [(b"content-type", b"application/grpc")]
+    last = [(b"grpc-status", b"7")]
+    await stream.app_send(
+        {"type": "http.response.trailers", "headers": first, "more_trailers": True}
+    )
+    stream.send.assert_not_awaited()
+    await stream.app_send({"type": "http.response.trailers", "headers": last})
+    assert stream.send.await_args_list == [
+        call(Response(1, first + last, 200, end_stream=True)),
+        call(StreamClosed(1)),
+    ]
 
 
 @pytest.mark.asyncio

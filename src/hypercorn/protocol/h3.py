@@ -84,9 +84,10 @@ class H3Protocol:
         elif isinstance(event, StreamZeroCopySend):
             pass  # todo??
         elif isinstance(event, (EndBody, EndData)):
-            if isinstance(event, EndBody) and event.headers is not None:
-                self.connection.send_headers(event.stream_id, event.headers)
-            self.connection.send_data(event.stream_id, b"", True)
+            if isinstance(event, EndBody) and event.headers:
+                self.connection.send_headers(event.stream_id, event.headers, end_stream=True)
+            else:
+                self.connection.send_data(event.stream_id, b"", end_stream=True)
             await self.send()
         elif isinstance(event, TrailerHeadersSend):
             self.connection.send_headers(event.stream_id, event.headers, event.end_stream)

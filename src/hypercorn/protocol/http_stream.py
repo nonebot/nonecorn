@@ -22,6 +22,7 @@ from ..typing import (
     AppWrapper,
     ASGISendEvent,
     HTTPResponseStartEvent,
+    HTTPResponseTrailersEvent,
     HTTPScope,
     TaskGroup,
     WorkerContext,
@@ -77,6 +78,7 @@ class HTTPStream:
         self.task_group = task_group
         self.tls = tls
         self.trailers_expected: bool = False
+        self._trailer_headers: list[tuple[bytes, bytes]] = []
 
     @property
     def idle(self) -> bool:
@@ -263,49 +265,36 @@ class HTTPStream:
 
                 if not message.get("more_body", False) and not self.trailers_expected:
                     await self._send_closed(EndBody(stream_id=self.stream_id))
-            elif (
-                message["type"] == "http.response.trailers"
-                and self.state == ASGIHTTPState.REQUEST
-                and self.scope["http_version"] in ("2", "3")
-                and self._accepts_trailers()
-            ):
-                # gRPC trailers-only responses end on the initial HEADERS frame.
-                headers = build_and_validate_headers(message.get("headers", []))
-                self.response = {"type": "http.response.start", "status": 200, "headers": headers}
-                self.trailers_expected = message.get("more_trailers", False)
-                response = Response(
-                    stream_id=self.stream_id,
-                    headers=headers,
-                    status_code=200,
-                    end_stream=not self.trailers_expected,
-                )
-                if self.trailers_expected:
-                    self.state = ASGIHTTPState.RESPONSE
-                    await self.send(response)
-                else:
-                    await self._send_closed(response)
-            elif (
-                message["type"] == "http.response.trailers" and self.state == ASGIHTTPState.RESPONSE
-            ):
-                more_trailers = message.get("more_trailers", False)
-                if not self._accepts_trailers():
-                    if not more_trailers:
-                        await self._send_closed(EndBody(stream_id=self.stream_id))
-                else:
-                    trailers = TrailerHeadersSend(
-                        stream_id=self.stream_id,
-                        headers=build_and_validate_headers(message.get("headers", [])),
-                        end_stream=not more_trailers,
-                    )
-                    if more_trailers:
-                        await self.send(trailers)
-                    elif self.scope["http_version"] == "2":
-                        # HTTP/2 uses EndBody to finish its send buffer.
-                        await self._send_closed(trailers, EndBody(stream_id=self.stream_id))
-                    else:
-                        await self._send_closed(trailers)
+            elif message["type"] == "http.response.trailers":
+                await self._send_trailers(message)
             else:
                 raise UnexpectedMessageError(self.state, message["type"])
+
+    async def _send_trailers(self, message: HTTPResponseTrailersEvent) -> None:
+        accepted = self._accepts_trailers()
+        if self.state == ASGIHTTPState.REQUEST:
+            if self.scope["http_version"] not in ("2", "3") or not accepted:
+                raise UnexpectedMessageError(self.state, message["type"])
+        elif self.state != ASGIHTTPState.RESPONSE:
+            raise UnexpectedMessageError(self.state, message["type"])
+
+        # ASGI can split trailers across messages, but HTTP needs one final block.
+        if accepted:
+            self._trailer_headers.extend(build_and_validate_headers(message.get("headers", [])))
+        if message.get("more_trailers", False):
+            return
+
+        headers = self._trailer_headers
+        if self.state == ASGIHTTPState.REQUEST:
+            # gRPC trailers-only responses end on the initial HEADERS frame.
+            self.response = {"type": "http.response.start", "status": 200, "headers": headers}
+            await self._send_closed(
+                Response(self.stream_id, headers, status_code=200, end_stream=True)
+            )
+        elif headers:
+            await self._send_closed(TrailerHeadersSend(self.stream_id, headers))
+        else:
+            await self._send_closed(EndBody(stream_id=self.stream_id))
 
     def _accepts_trailers(self) -> bool:
         return any(

@@ -358,14 +358,19 @@ async def test_send_reject(stream: WSStream) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trailers", [False, True])
-async def test_rejection_closes_after_last_part(stream: WSStream, trailers: bool) -> None:
+@pytest.mark.parametrize("version", ["1.1", "2"])
+async def test_rejection_closes_after_last_part(
+    stream: WSStream, trailers: bool, version: str
+) -> None:
     headers = [
         (b"connection", b"upgrade"),
         (b"upgrade", b"websocket"),
         (b"sec-websocket-version", b"13"),
         (b"sec-websocket-key", b"UnQ3lpJAH6j2PslA993iKQ=="),
     ]
-    await stream.handle(Request(1, headers, "1.1", "GET", b"/", ConnectionState({})))
+    if version == "2":
+        headers = [(b"sec-websocket-version", b"13")]
+    await stream.handle(Request(1, headers, version, "GET", b"/", ConnectionState({})))
     await stream.app_send(
         {
             "type": "websocket.http.response.start",

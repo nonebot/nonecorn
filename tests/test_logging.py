@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -15,7 +16,6 @@ from hypercorn.typing import HTTPScope, ResponseSummary
     "target, expected_name, expected_handler_type",
     [
         ("-", "hypercorn.access", logging.StreamHandler),
-        ("/tmp/path", "hypercorn.access", logging.FileHandler),
         (logging.getLogger("test_special"), "test_special", None),
         (None, None, None),
     ],
@@ -41,6 +41,22 @@ def test_access_logger_init(
             assert logger.access_logger.handlers == []
         else:
             assert isinstance(logger.access_logger.handlers[0], expected_handler_type)
+
+
+def test_access_logger_file(tmp_path: Path) -> None:
+    config = Config()
+    path = tmp_path / "access.log"
+    config.accesslog = str(path)
+    logger = Logger(config).access_logger
+    assert logger is not None
+    handler = logger.handlers[0]
+    try:
+        assert logger.name == "hypercorn.access"
+        assert isinstance(handler, logging.FileHandler)
+        assert Path(handler.baseFilename) == path
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import cast
-from unittest.mock import AsyncMock, Mock, PropertyMock
+from unittest.mock import AsyncMock, Mock
 
 import h2
 import h11
@@ -13,7 +13,7 @@ from hypercorn.app_wrappers import ASGIWrapper
 from hypercorn.config import Config
 from hypercorn.trio.tcp_server import TCPServer
 from hypercorn.trio.worker_context import WorkerContext
-from ..helpers import MockSocket, SANITY_BODY, sanity_framework
+from ..helpers import MockSocket, MockSSLObject, SANITY_BODY, sanity_framework
 
 
 @pytest.mark.trio
@@ -98,13 +98,22 @@ async def test_http1_websocket(nursery: trio._core._run.Nursery) -> None:
     assert list(client.events()) == [wsproto.events.CloseConnection(code=1000, reason="")]
 
 
+def _http2_stream_pair() -> tuple[trio.abc.Stream, trio.SSLStream[trio.SocketStream]]:
+    client_stream, server_stream = trio.testing.memory_stream_pair()
+    ssl_object = MockSSLObject()
+    tls_stream = Mock(
+        wraps=server_stream,
+        transport_stream=Mock(socket=MockSocket()),
+        _ssl_object=ssl_object,
+        do_handshake=AsyncMock(),
+        selected_alpn_protocol=ssl_object.selected_alpn_protocol,
+    )
+    return client_stream, tls_stream
+
+
 @pytest.mark.trio
 async def test_http2_request(nursery: trio._core._run.Nursery) -> None:
-    client_stream, server_stream = trio.testing.memory_stream_pair()
-    server_stream = cast("trio.SSLStream[trio.SocketStream]", server_stream)
-    server_stream.transport_stream = Mock(return_value=PropertyMock(return_value=MockSocket()))
-    server_stream.do_handshake = AsyncMock()  # type: ignore[method-assign]
-    server_stream.selected_alpn_protocol = Mock(return_value="h2")
+    client_stream, server_stream = _http2_stream_pair()
     server = TCPServer(
         ASGIWrapper(sanity_framework), Config(), WorkerContext(None), {}, server_stream
     )
@@ -158,11 +167,7 @@ async def test_http2_request(nursery: trio._core._run.Nursery) -> None:
 
 @pytest.mark.trio
 async def test_http2_websocket(nursery: trio._core._run.Nursery) -> None:
-    client_stream, server_stream = trio.testing.memory_stream_pair()
-    server_stream = cast("trio.SSLStream[trio.SocketStream]", server_stream)
-    server_stream.transport_stream = Mock(return_value=PropertyMock(return_value=MockSocket()))
-    server_stream.do_handshake = AsyncMock()  # type: ignore[method-assign]
-    server_stream.selected_alpn_protocol = Mock(return_value="h2")
+    client_stream, server_stream = _http2_stream_pair()
     server = TCPServer(
         ASGIWrapper(sanity_framework), Config(), WorkerContext(None), {}, server_stream
     )

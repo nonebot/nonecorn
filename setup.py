@@ -13,7 +13,7 @@ with open(os.path.join(PROJECT_ROOT, "README.rst")) as file_:
 
 INSTALL_REQUIRES = [
     "h11",
-    "h2 >= 4.3.0",
+    "h2 >= 4.4.1",
     "priority",
     "wsproto >= 0.14.0",
 ]
