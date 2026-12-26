@@ -22,7 +22,7 @@ classifiers = [
 license = {text = "MIT"}
 readme = "README.rst"
 dependencies = [
-    "h11",
+    "h11 >= 0.16.0",
     "h2 >= 4.4.1",
     "priority",
     "wsproto >= 0.14.0"
