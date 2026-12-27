@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
+from unittest.mock import patch
 
 import pytest
 
@@ -8,6 +10,7 @@ from hypercorn.app_wrappers import ASGIWrapper
 from hypercorn.asyncio.tcp_server import TCPServer
 from hypercorn.asyncio.worker_context import WorkerContext
 from hypercorn.config import Config
+from hypercorn.events import RawData, ZeroCopySend
 from .helpers import MemoryReader, MemoryWriter
 from ..helpers import assert_half_close_response, echo_framework
 
@@ -52,3 +55,48 @@ async def test_complets_on_half_close() -> None:
     while part := await server.writer.receive():  # type: ignore
         data.extend(part)
     assert_half_close_response(bytes(data))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zero_copy", [False, True])
+async def test_close_while_waiting_for_send_lock(zero_copy: bool) -> None:
+    writer = MemoryWriter()
+    server = TCPServer(
+        ASGIWrapper(echo_framework),
+        asyncio.get_running_loop(),
+        Config(),
+        WorkerContext(None),
+        {},
+        MemoryReader(),  # type: ignore
+        writer,  # type: ignore
+    )
+    event = ZeroCopySend(BytesIO(b"data")) if zero_copy else RawData(b"data")
+    with patch.object(server, "zerocopysend") as sendfile, patch.object(writer, "write") as write:
+        async with server.send_lock:
+            task = asyncio.create_task(server.protocol_send(event))
+            await asyncio.sleep(0)
+            writer.close()
+        await task
+        write.assert_not_called()
+        sendfile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_zero_copy_checks_for_close_after_drain() -> None:
+    writer = MemoryWriter()
+    server = TCPServer(
+        ASGIWrapper(echo_framework),
+        asyncio.get_running_loop(),
+        Config(),
+        WorkerContext(None),
+        {},
+        MemoryReader(),  # type: ignore
+        writer,  # type: ignore
+    )
+    event = ZeroCopySend(BytesIO(b"data"), offset=1, count=2)
+    with patch.object(server, "zerocopysend") as sendfile:
+        await server.protocol_send(event)
+        sendfile.assert_awaited_once_with(event.file, 1, 2)
+        with patch.object(writer, "drain", side_effect=writer.close):
+            await server.protocol_send(event)
+        sendfile.assert_awaited_once()

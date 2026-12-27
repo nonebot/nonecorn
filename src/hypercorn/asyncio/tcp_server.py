@@ -103,12 +103,15 @@ class TCPServer:
             case RawData() | ZeroCopySend():
                 try:
                     async with self.send_lock:
+                        if self.writer.is_closing():
+                            return
                         if isinstance(event, RawData):
                             self.writer.write(event.data)
                             await self.writer.drain()
                         else:
                             await self.writer.drain()
-                            await self.zerocopysend(event.file, event.offset, event.count)
+                            if not self.writer.is_closing():
+                                await self.zerocopysend(event.file, event.offset, event.count)
                 except (ConnectionError, RuntimeError):
                     await self.protocol.handle(Closed())
             case Updated():
@@ -159,6 +162,7 @@ class TCPServer:
             OSError,
             RuntimeError,
             asyncio.CancelledError,
+            SSLError,
         ):
             pass  # Already closed
         finally:
