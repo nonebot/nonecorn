@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
-from json import dumps
+from json import dumps, loads
 from socket import AF_INET
 from typing import cast
 
@@ -78,6 +78,18 @@ async def echo_framework(
             await send({"type": "websocket.accept"})  # type: ignore
         elif event["type"] == "websocket.receive":
             await send({"type": "websocket.send", "text": event["text"], "bytes": event["bytes"]})
+
+
+def assert_half_close_response(data: bytes) -> None:
+    headers, body = data.split(b"\r\n\r\n", 1)
+    assert headers == (
+        b"HTTP/1.1 200 \r\ncontent-length: "
+        + str(len(body)).encode()
+        + b"\r\ndate: Thu, 01 Jan 1970 01:23:20 GMT\r\nserver: hypercorn-h11"
+    )
+    extensions = loads(body)["scope"]["extensions"]
+    assert "http.response.trailers" in extensions
+    assert "http.response.pathsend" in extensions
 
 
 async def sanity_framework(

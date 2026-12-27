@@ -9,7 +9,7 @@ from hypercorn.asyncio.tcp_server import TCPServer
 from hypercorn.asyncio.worker_context import WorkerContext
 from hypercorn.config import Config
 from .helpers import MemoryReader, MemoryWriter
-from ..helpers import echo_framework
+from ..helpers import assert_half_close_response, echo_framework
 
 
 @pytest.mark.asyncio
@@ -32,7 +32,6 @@ async def test_completes_on_closed() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skip  # Need to understand how this should work with ClientDisconnectedErrors
 async def test_complets_on_half_close() -> None:
     event_loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
 
@@ -49,8 +48,7 @@ async def test_complets_on_half_close() -> None:
     await server.reader.send(b"GET / HTTP/1.1\r\nHost: hypercorn\r\n\r\n")  # type: ignore
     server.reader.close()  # type: ignore
     await task
-    data = await server.writer.receive()  # type: ignore
-    assert (
-        data
-        == b"HTTP/1.1 200 \r\ncontent-length: 348\r\ndate: Thu, 01 Jan 1970 01:23:20 GMT\r\nserver: hypercorn-h11\r\n\r\n"  # noqa: E501
-    )
+    data = bytearray()
+    while part := await server.writer.receive():  # type: ignore
+        data.extend(part)
+    assert_half_close_response(bytes(data))

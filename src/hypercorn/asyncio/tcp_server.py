@@ -31,6 +31,7 @@ class TCPServer:
         self.app = app
         self.config = config
         self.context = context
+        self.lifespan_state = state
         self.loop = loop
         self.protocol: ProtocolWrapper
         self.reader = reader
@@ -39,7 +40,6 @@ class TCPServer:
         if can_sendfile(loop, is_ssl(writer.transport)):
             self.writer.transport.set_write_buffer_limits(0)
         self.send_lock = asyncio.Lock()
-        self.state = state
         self.idle_task = AsyncioSingleTask()
 
     def __await__(self) -> Generator[Any]:
@@ -70,7 +70,7 @@ class TCPServer:
                     self.config,
                     self.context,
                     task_group,
-                    ConnectionState(self.state),
+                    ConnectionState(self.lifespan_state),
                     ssl,
                     client,
                     server,
@@ -87,23 +87,25 @@ class TCPServer:
             await self._close()
 
     async def protocol_send(self, event: Event) -> None:
-        if isinstance(event, RawData):
-            async with self.send_lock:
+        match event:
+            case Closed():
+                await self._close()
+            case RawData() | ZeroCopySend():
                 try:
-                    self.writer.write(event.data)
-                    await self.writer.drain()
+                    async with self.send_lock:
+                        if isinstance(event, RawData):
+                            self.writer.write(event.data)
+                            await self.writer.drain()
+                        else:
+                            await self.writer.drain()
+                            await self.zerocopysend(event.file, event.offset, event.count)
                 except (ConnectionError, RuntimeError):
                     await self.protocol.handle(Closed())
-        elif isinstance(event, ZeroCopySend):
-            await self.writer.drain()
-            await self.zerocopysend(event.file, event.offset, event.count)
-        elif isinstance(event, Closed):
-            await self._close()
-        elif isinstance(event, Updated):
-            if event.idle:
-                await self.idle_task.restart(self._task_group, self._idle_timeout)
-            else:
-                await self.idle_task.stop()
+            case Updated():
+                if event.idle:
+                    await self.idle_task.restart(self._task_group, self._idle_timeout)
+                else:
+                    await self.idle_task.stop()
 
     async def zerocopysend(
         self, file: IO[bytes], offset: Optional[int] = None, count: Optional[int] = None
@@ -123,15 +125,16 @@ class TCPServer:
             )
 
     async def _read_data(self) -> None:
-        while not self.reader.at_eof():
+        while True:
             try:
                 data = await asyncio.wait_for(self.reader.read(MAX_RECV), self.config.read_timeout)
             except (ConnectionError, OSError, TimeoutError, SSLError):
+                await self.protocol.handle(Closed())
                 break
             else:
                 await self.protocol.handle(RawData(data))
-
-        await self.protocol.handle(Closed())
+                if data == b"":
+                    break
 
     async def _close(self) -> None:
         try:

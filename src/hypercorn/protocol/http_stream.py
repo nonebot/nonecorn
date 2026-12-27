@@ -4,6 +4,7 @@ import os
 from collections.abc import Awaitable, Callable
 from enum import auto, Enum
 from time import time
+from typing import cast
 from urllib.parse import unquote
 
 from .events import (
@@ -20,10 +21,16 @@ from .events import (
 from ..config import Config
 from ..typing import (
     AppWrapper,
+    ASGIReceiveEvent,
     ASGISendEvent,
+    HTTPEarlyHintEvent,
+    HTTPResponseBodyEvent,
+    HTTPResponsePathsendEvent,
     HTTPResponseStartEvent,
     HTTPResponseTrailersEvent,
     HTTPScope,
+    HTTPServerPushEvent,
+    HTTPZeroCopySendEvent,
     TaskGroup,
     WorkerContext,
 )
@@ -31,7 +38,9 @@ from ..utils import (
     build_and_validate_headers,
     ClientDisconnectedError,
     suppress_body,
+    UnexpectedEventError,
     UnexpectedMessageError,
+    UnsupportedMessageError,
     valid_server_name,
 )
 
@@ -39,12 +48,11 @@ PUSH_VERSIONS = {"2", "3"}
 EARLY_HINTS_VERSIONS = {"2", "3"}
 
 
-class ASGIHTTPState(Enum):
-    # The ASGI Spec is clear that a response should not start till the
-    # framework has sent at least one body message hence why this
-    # state tracking is required.
+class AppState(Enum):
+    OPEN = auto()
     REQUEST = auto()
     RESPONSE = auto()
+    TRAILERS = auto()
     CLOSED = auto()
 
 
@@ -63,6 +71,8 @@ class HTTPStream:
         tls: dict | None = None,
     ) -> None:
         self.app = app
+        self.app_put: Callable[[ASGIReceiveEvent], Awaitable[None]]
+        self.app_state = AppState.OPEN
         self.client = client
         self.closed = False
         self.config = config
@@ -73,11 +83,11 @@ class HTTPStream:
         self.scheme = "https" if ssl else "http"
         self.server = server
         self.start_time: float
-        self.state = ASGIHTTPState.REQUEST
         self.stream_id = stream_id
         self.task_group = task_group
         self.tls = tls
-        self.trailers_expected: bool = False
+        self._trailers_only = False
+        self._stream_closed_sent = False
         self._trailer_headers: list[tuple[bytes, bytes]] = []
 
     @property
@@ -85,78 +95,131 @@ class HTTPStream:
         return False
 
     async def handle(self, event: Event) -> None:
-        if self.closed:
-            return
-        elif isinstance(event, Request):
-            self.start_time = time()
-            path, _, query_string = event.raw_path.partition(b"?")
-            self.scope = {
-                "type": "http",
-                "http_version": event.http_version,
-                "asgi": {"spec_version": "2.4", "version": "3.0"},
-                "method": event.method,
-                "scheme": self.scheme,
-                "path": unquote(path.decode("latin-1")),
-                "raw_path": path,
-                "query_string": query_string,
-                "root_path": self.config.root_path,
-                "headers": event.headers,
-                "client": self.client,
-                "server": self.server,
-                "state": event.state.copy(),  # type: ignore[typeddict-item]
-                "extensions": {},
-            }
-            self.scope["extensions"]["http.response.trailers"] = {}
-            self.scope["extensions"]["http.response.pathsend"] = {}
-            if event.http_version in PUSH_VERSIONS:
-                self.scope["extensions"]["http.response.push"] = {}
-            elif self.context.can_sendfile(self.scheme == "https"):
-                self.scope["extensions"]["http.response.zerocopysend"] = {}
-            if self.scheme == "https" and self.tls:
-                self.scope["extensions"]["tls"] = self.tls
-
-            if event.http_version in EARLY_HINTS_VERSIONS:
-                self.scope["extensions"]["http.response.early_hint"] = {}
-
-            if valid_server_name(self.config, event):
-                self.app_put = await self.task_group.spawn_app(
-                    self.app, self.config, self.scope, self.app_send
+        match event, self.app_state:
+            case Body(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
+                await self.app_put(
+                    {"type": "http.request", "body": bytes(event.data), "more_body": True}
                 )
-            else:
-                await self._send_error_response(404)
-                self.closed = True
-
-        elif isinstance(event, Body):
-            await self.app_put(
-                {"type": "http.request", "body": bytes(event.data), "more_body": True}
-            )
-        elif isinstance(event, EndBody):
-            await self.app_put({"type": "http.request", "body": b"", "more_body": False})
-            if event.headers:
+            case Body(), AppState.CLOSED:
+                pass  # Ignore as app has finished
+            case EndBody(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
+                await self.app_put({"type": "http.request", "body": b"", "more_body": False})
+                if event.headers:
+                    await self.app_put({"type": "http.request.trailers", "headers": event.headers})
+            case TrailerHeadersSend(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
                 await self.app_put({"type": "http.request.trailers", "headers": event.headers})
-        elif isinstance(event, StreamClosed):
-            self.closed = True
-            if self.state != ASGIHTTPState.CLOSED:
-                await self.config.log.access(self.scope, None, time() - self.start_time)
-            if self.app_put is not None:
+            case EndBody() | TrailerHeadersSend(), AppState.CLOSED:
+                pass  # Ignore as app has finished
+            case Request(), AppState.OPEN:
+                self.start_time = time()
+                path, _, query_string = event.raw_path.partition(b"?")
+                self.scope = {
+                    "type": "http",
+                    "http_version": event.http_version,
+                    "asgi": {"spec_version": "2.4", "version": "3.0"},
+                    "method": event.method,
+                    "scheme": self.scheme,
+                    "path": unquote(path.decode("latin-1")),
+                    "raw_path": path,
+                    "query_string": query_string,
+                    "root_path": self.config.root_path,
+                    "headers": event.headers,
+                    "client": self.client,
+                    "server": self.server,
+                    "state": event.state.copy(),  # type: ignore[typeddict-item]
+                    "extensions": {},
+                }
+
+                self.scope["extensions"]["http.response.trailers"] = {}
+                self.scope["extensions"]["http.response.pathsend"] = {}
+                if event.http_version in PUSH_VERSIONS:
+                    self.scope["extensions"]["http.response.push"] = {}
+                elif self.context.can_sendfile(self.scheme == "https"):
+                    self.scope["extensions"]["http.response.zerocopysend"] = {}
+                if self.scheme == "https" and self.tls:
+                    self.scope["extensions"]["tls"] = self.tls
+
+                if event.http_version in EARLY_HINTS_VERSIONS:
+                    self.scope["extensions"]["http.response.early_hint"] = {}
+
+                if valid_server_name(self.config, event.headers):
+                    self.app_state = AppState.REQUEST
+                    self.app_put = await self.task_group.spawn_app(
+                        self.app, self.config, self.scope, self.app_send
+                    )
+                else:
+                    await self._send_error_response(404)
+                    await self._close_stream()
+            case StreamClosed(), AppState.OPEN | AppState.CLOSED:
+                self.app_state = AppState.CLOSED
+                self.closed = True
+            case StreamClosed(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
+                self.app_state = AppState.CLOSED
+                self.closed = True
                 await self.app_put({"type": "http.disconnect"})
-        elif isinstance(event, TrailerHeadersSend):
-            await self.app_put({"type": "http.request.trailers", "headers": event.headers})
+                await self.config.log.access(self.scope, None, time() - self.start_time)
+            case _, _:
+                original_state = self.app_state
+                self.app_state = AppState.CLOSED
+                raise UnexpectedEventError(str(original_state), str(type(event)))
 
     async def app_send(self, message: ASGISendEvent | None) -> None:
-        if message is None:  # ASGI App has finished sending messages
-            if not self.closed and self.state != ASGIHTTPState.CLOSED:
-                # Cleanup if required
-                if self.state == ASGIHTTPState.REQUEST:
-                    await self._send_error_response(500)
-                await self.send(StreamClosed(stream_id=self.stream_id))
-        elif self.closed:
-            raise ClientDisconnectedError()
-        else:
-            if message["type"] == "http.response.start" and self.state == ASGIHTTPState.REQUEST:
+        match message, self.app_state, self.closed:
+            case (
+                {
+                    "type": "http.response.body"
+                    | "http.response.zerocopysend"
+                    | "http.response.pathsend"
+                },
+                AppState.RESPONSE,
+                False,
+            ):
+                await self._send_body(
+                    cast(
+                        HTTPResponseBodyEvent | HTTPZeroCopySendEvent | HTTPResponsePathsendEvent,
+                        message,
+                    )
+                )
+            case {"type": "http.response.early_hint"}, AppState.REQUEST, False:
+                message = cast(HTTPEarlyHintEvent, message)
+                if self.scope["http_version"] in EARLY_HINTS_VERSIONS:
+                    headers = [(b"link", bytes(link).strip()) for link in message["links"]]
+                    await self.send(
+                        InformationalResponse(
+                            stream_id=self.stream_id,
+                            headers=headers,
+                            status_code=103,
+                        )
+                    )
+                else:
+                    raise UnsupportedMessageError(message["type"], self.scope["http_version"])
+            case {"type": "http.response.push"}, AppState.REQUEST | AppState.RESPONSE, False:
+                message = cast(HTTPServerPushEvent, message)
+                if self.scope["http_version"] in PUSH_VERSIONS:
+                    if not isinstance(message["path"], str):
+                        raise TypeError(f"{message['path']} must be str")
+                    headers = [(b":scheme", self.scope["scheme"].encode())]
+                    for name, value in self.scope["headers"]:
+                        if name == b"host":
+                            headers.append((b":authority", value))
+                    headers.extend(build_and_validate_headers(message["headers"]))
+                    await self.send(
+                        Request(
+                            stream_id=self.stream_id,
+                            headers=headers,
+                            http_version=self.scope["http_version"],
+                            method="GET",
+                            raw_path=message["path"].encode(),
+                            state=self.scope["state"],
+                        )
+                    )
+                else:
+                    raise UnsupportedMessageError(message["type"], self.scope["http_version"])
+            case {"type": "http.response.start"}, AppState.REQUEST, False:
+                message = cast(HTTPResponseStartEvent, message)
                 self.response = message
-                self.trailers_expected = message.get("trailers", False)
                 headers = build_and_validate_headers(self.response.get("headers", []))
+                self.app_state = AppState.RESPONSE
                 await self.send(
                     Response(
                         stream_id=self.stream_id,
@@ -164,120 +227,77 @@ class HTTPStream:
                         status_code=int(self.response["status"]),
                     )
                 )
-                self.state = ASGIHTTPState.RESPONSE
-            elif (
-                message["type"] == "http.response.push"
-                and self.scope["http_version"] in PUSH_VERSIONS
+            case (
+                {"type": "http.response.trailers"},
+                AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS,
+                False,
             ):
-                if not isinstance(message["path"], str):
-                    raise TypeError(f"{message['path']} should be a str")
-                headers = [(b":scheme", self.scope["scheme"].encode())]
-                for name, value in self.scope["headers"]:
-                    if name == b"host":
-                        headers.append((b":authority", value))
-                headers.extend(build_and_validate_headers(message["headers"]))
-                await self.send(
-                    Request(
-                        stream_id=self.stream_id,
-                        headers=headers,
-                        http_version=self.scope["http_version"],
-                        method="GET",
-                        raw_path=message["path"].encode(),
-                        state=self.scope["state"],
-                    )
-                )
-            elif (
-                message["type"] == "http.response.early_hint"
-                and self.scope["http_version"] in EARLY_HINTS_VERSIONS
-                and self.state == ASGIHTTPState.REQUEST
-            ):
-                headers = [(b"link", bytes(link).strip()) for link in message["links"]]
-                await self.send(
-                    InformationalResponse(
-                        stream_id=self.stream_id,
-                        headers=headers,
-                        status_code=103,
-                    )
-                )
-            elif message["type"] == "http.response.body" and self.state == ASGIHTTPState.RESPONSE:
-                if (
-                    not suppress_body(self.scope["method"], int(self.response["status"]))
-                    and message.get("body", b"") != b""
-                ):
+                await self._send_trailers(cast(HTTPResponseTrailersEvent, message))
+            case None, AppState.REQUEST, False:
+                await self._send_error_response(500)
+                await self._close_stream()
+            case None, _, _:
+                await self._close_stream()
+            case _, _, True:
+                raise ClientDisconnectedError()
+            case _, _, _:
+                original_state = self.app_state
+                self.app_state = AppState.CLOSED
+                raise UnexpectedMessageError(original_state, message["type"])
+
+    async def _send_body(
+        self, message: HTTPResponseBodyEvent | HTTPZeroCopySendEvent | HTTPResponsePathsendEvent
+    ) -> None:
+        if not suppress_body(self.scope["method"], int(self.response["status"])):
+            if message["type"] == "http.response.body":
+                if message.get("body", b""):
                     await self.send(
                         Body(
-                            stream_id=self.stream_id,
-                            data=bytes(message.get("body", b"")),
+                            self.stream_id,
+                            bytes(message["body"]),
                             flush=message.get("flush", False),
                         )
                     )
-
-                if not message.get("more_body", False) and not self.trailers_expected:
-                    await self._send_closed(
-                        EndBody(stream_id=self.stream_id, headers=list(message.get("headers", [])))
-                    )
-            elif (
-                message["type"] == "http.response.zerocopysend"
-                and self.state == ASGIHTTPState.RESPONSE
-            ):
-                if (
-                    not suppress_body(self.scope["method"], int(self.response["status"]))
-                    and message.get("file") is not None
-                ):
+            elif message["type"] == "http.response.zerocopysend":
+                if message.get("file") is not None:
                     await self.send(
                         ZeroCopySend(
-                            stream_id=self.stream_id,
-                            file=message.get("file"),
-                            offset=message.get("offset"),
-                            count=message.get("count"),
+                            self.stream_id,
+                            message["file"],
+                            message.get("offset"),
+                            message.get("count"),
                         )
                     )
-
-                if not message.get("more_body", False) and not self.trailers_expected:
-                    await self._send_closed(
-                        EndBody(stream_id=self.stream_id, headers=list(message.get("headers", [])))
-                    )
-            elif (
-                message["type"] == "http.response.pathsend" and self.state == ASGIHTTPState.RESPONSE
-            ):
-                if not suppress_body(
-                    self.scope["method"], int(self.response["status"])
-                ) and os.path.exists(message["path"]):
+            elif os.path.exists(message["path"]):
+                with open(message["path"], "rb") as file:
                     if "http.response.zerocopysend" in self.scope["extensions"]:
-                        if os.name == "nt":
-                            open_mode = os.O_RDONLY | os.O_BINARY
-                        else:
-                            open_mode = os.O_RDONLY
-                        fd = os.open(message["path"], open_mode)
-                        try:
-                            await self.send(
-                                ZeroCopySend(
-                                    stream_id=self.stream_id,
-                                    file=fd,
-                                )
-                            )
-                        finally:
-                            os.close(fd)
+                        await self.send(ZeroCopySend(self.stream_id, file.fileno()))
                     else:
-                        with open(message["path"], "rb") as f:
-                            while chunk := f.read(65536):
-                                await self.send(Body(stream_id=self.stream_id, data=chunk))
+                        while chunk := file.read(65536):
+                            await self.send(Body(self.stream_id, chunk))
 
-                if not message.get("more_body", False) and not self.trailers_expected:
-                    await self._send_closed(EndBody(stream_id=self.stream_id))
-            elif message["type"] == "http.response.trailers":
-                await self._send_trailers(message)
+        if not message.get("more_body", False) and not self.closed:
+            if self.response.get("trailers", False):
+                self.app_state = AppState.TRAILERS
             else:
-                raise UnexpectedMessageError(self.state, message["type"])
+                headers = (
+                    []
+                    if message["type"] == "http.response.pathsend"
+                    else list(message.get("headers", []))
+                )
+                await self._send_closed(EndBody(self.stream_id, headers))
 
     async def _send_trailers(self, message: HTTPResponseTrailersEvent) -> None:
-        accepted = self._accepts_trailers()
-        if self.state == ASGIHTTPState.REQUEST:
+        accepted = any(
+            name.lower() == b"te" and value.lower() == b"trailers"
+            for name, value in self.scope["headers"]
+        )
+        if self.app_state == AppState.REQUEST:
             if self.scope["http_version"] not in ("2", "3") or not accepted:
-                raise UnexpectedMessageError(self.state, message["type"])
-        elif self.state != ASGIHTTPState.RESPONSE:
-            raise UnexpectedMessageError(self.state, message["type"])
+                raise UnexpectedMessageError(self.app_state, message["type"])
+            self._trailers_only = True
 
+        self.app_state = AppState.TRAILERS
         # ASGI can split trailers across messages, but HTTP needs one final block.
         if accepted:
             self._trailer_headers.extend(build_and_validate_headers(message.get("headers", [])))
@@ -285,7 +305,7 @@ class HTTPStream:
             return
 
         headers = self._trailer_headers
-        if self.state == ASGIHTTPState.REQUEST:
+        if self._trailers_only:
             # gRPC trailers-only responses end on the initial HEADERS frame.
             self.response = {"type": "http.response.start", "status": 200, "headers": headers}
             await self._send_closed(
@@ -296,22 +316,6 @@ class HTTPStream:
         else:
             await self._send_closed(EndBody(stream_id=self.stream_id))
 
-    def _accepts_trailers(self) -> bool:
-        return any(
-            name == b"te" and value.lower() == b"trailers" for name, value in self.scope["headers"]
-        )
-
-    async def _send_closed(self, *events: Event, close_stream: bool = True) -> None:
-        if self.closed or self.state == ASGIHTTPState.CLOSED:
-            return
-        # Sending the final event may re-enter handle(StreamClosed) before we resume.
-        self.state = ASGIHTTPState.CLOSED
-        for event in events:
-            await self.send(event)
-        await self.config.log.access(self.scope, self.response, time() - self.start_time)
-        if close_stream:
-            await self.send(StreamClosed(stream_id=self.stream_id))
-
     async def _send_error_response(self, status_code: int) -> None:
         self.response = {"type": "http.response.start", "status": status_code, "headers": []}
         await self._send_closed(
@@ -321,5 +325,19 @@ class HTTPStream:
                 status_code=status_code,
             ),
             EndBody(stream_id=self.stream_id),
-            close_stream=False,  # The caller handles cleanup for failed requests.
         )
+
+    async def _send_closed(self, *events: Event) -> None:
+        # Sending a final frame may synchronously re-enter handle(StreamClosed).
+        self.app_state = AppState.CLOSED
+        for event in events:
+            await self.send(event)
+        await self.config.log.access(self.scope, self.response, time() - self.start_time)
+
+    async def _close_stream(self) -> None:
+        # Release the stream when the app exits, after the final frame has been sent.
+        if self.closed or self._stream_closed_sent:
+            return
+        self.app_state = AppState.CLOSED
+        self._stream_closed_sent = True
+        await self.send(StreamClosed(stream_id=self.stream_id))

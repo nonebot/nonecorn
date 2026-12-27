@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from enum import auto, Enum
 from io import BytesIO, StringIO
 from time import time
+from typing import cast
 from urllib.parse import unquote
 
 from wsproto.connection import Connection, ConnectionState, ConnectionType
@@ -36,14 +37,18 @@ from .events import (
 from ..config import Config
 from ..typing import (
     AppWrapper,
+    ASGIReceiveEvent,
     ASGISendEvent,
     TaskGroup,
     WebsocketAcceptEvent,
+    WebsocketCloseEvent,
+    WebsocketReceiveEvent,
     WebsocketResponseBodyEvent,
     WebsocketResponseStartEvent,
     WebsocketResponseTrailersEvent,
     WebsocketResponseZeroCopySendEvent,
     WebsocketScope,
+    WebsocketSendEvent,
     WorkerContext,
 )
 from ..utils import (
@@ -51,19 +56,18 @@ from ..utils import (
     ClientDisconnectedError,
     split_list_header,
     suppress_body,
+    UnexpectedEventError,
     UnexpectedMessageError,
     valid_server_name,
 )
 
 
-class ASGIWebsocketState(Enum):
-    # Hypercorn supports the ASGI websocket HTTP response extension,
-    # which allows HTTP responses rather than acceptance.
+class AppState(Enum):
+    OPEN = auto()
     HANDSHAKE = auto()
     CONNECTED = auto()
     RESPONSE = auto()
     CLOSED = auto()
-    HTTPCLOSED = auto()
 
 
 class FrameTooLargeError(Exception):
@@ -183,7 +187,7 @@ class WebsocketBuffer:
         self.value = None
         self.length = 0
 
-    def to_message(self) -> dict:
+    def to_message(self) -> WebsocketReceiveEvent:
         return {
             "type": "websocket.receive",
             "bytes": self.value.getvalue() if isinstance(self.value, BytesIO) else None,
@@ -206,7 +210,8 @@ class WSStream:
         tls: dict | None = None,
     ) -> None:
         self.app = app
-        self.app_put: Callable | None = None
+        self.app_put: Callable[[ASGIReceiveEvent], Awaitable[None]] | None = None
+        self.app_state = AppState.OPEN
         self.buffer = WebsocketBuffer(config.websocket_max_message_size)
         self.client = client
         self.closed = False
@@ -221,7 +226,6 @@ class WSStream:
         self.scheme = "wss" if ssl else "ws"
         self.server = server
         self.start_time: float
-        self.state = ASGIWebsocketState.HANDSHAKE
         self.stream_id = stream_id
         self.tls = tls
 
@@ -232,97 +236,138 @@ class WSStream:
 
     @property
     def idle(self) -> bool:
-        return self.state in {ASGIWebsocketState.CLOSED, ASGIWebsocketState.HTTPCLOSED}
+        return self.app_state == AppState.CLOSED
 
     async def handle(self, event: Event) -> None:
-        if self.closed:
-            return
-        elif isinstance(event, Request):
-            self.start_time = time()
-            self.handshake = Handshake(
-                event.headers,
-                event.http_version,
-                enable_per_message_deflate=self.config.websocket_enable_per_message_deflate,
-            )
-            path, _, query_string = event.raw_path.partition(b"?")
-            self.scope = {
-                "type": "websocket",
-                "asgi": {"spec_version": "2.4", "version": "3.0"},
-                "scheme": self.scheme,
-                "http_version": event.http_version,
-                "path": unquote(path.decode("ascii")),
-                "raw_path": path,
-                "query_string": query_string,
-                "root_path": self.config.root_path,
-                "headers": event.headers,
-                "client": self.client,
-                "server": self.server,
-                "state": event.state.copy(),  # type: ignore[typeddict-item]
-                "subprotocols": self.handshake.subprotocols or [],
-                "extensions": {
-                    "websocket.http.response": {},
-                    "websocket.multiframe": {},
-                    "websocket.http.response.trailers": {},
-                },
-            }
-            if event.http_version == "1.1" and self.context.can_sendfile(self.scheme == "wss"):
-                self.scope["extensions"]["websocket.http.response.zerocopysend"] = {}
-            if self.scheme == "wss" and self.tls:
-                self.scope["extensions"]["tls"] = self.tls
-
-            if not valid_server_name(self.config, event):
-                await self._send_error_response(404)
-                self.closed = True
-            elif not self.handshake.is_valid():
-                self.closed = True
+        match event, self.app_state:
+            case Body() | Data(), AppState.CONNECTED:
+                self.connection.receive_data(event.data)
+                await self._handle_events()
+            case EndBody(), _:
+                pass  # HTTP/2 request stream ended
+            case Body() | Data(), AppState.CLOSED:
+                pass  # Ignore as app has finished
+            case Body() | Data(), AppState.HANDSHAKE:
+                self.app_state = AppState.CLOSED
                 await self._send_error_response(400)
-            else:
-                self.app_put = await self.task_group.spawn_app(
-                    self.app, self.config, self.scope, self.app_send
+            case Request(), AppState.OPEN:
+                self.start_time = time()
+                self.handshake = Handshake(
+                    event.headers,
+                    event.http_version,
+                    enable_per_message_deflate=self.config.websocket_enable_per_message_deflate,
                 )
-                await self.app_put({"type": "websocket.connect"})
-        elif isinstance(event, (Body, Data)) and not self.handshake.accepted:
-            self.closed = True
-            await self._send_error_response(400)
-        elif isinstance(event, (Body, Data)):
-            self.connection.receive_data(event.data)
-            await self._handle_events()
-        elif isinstance(event, StreamClosed):
-            self.closed = True
-            if self.app_put is not None:
-                if self.state in {ASGIWebsocketState.HTTPCLOSED, ASGIWebsocketState.CLOSED}:
-                    code = CloseReason.NORMAL_CLOSURE.value
+                path, _, query_string = event.raw_path.partition(b"?")
+                self.scope = {
+                    "type": "websocket",
+                    "asgi": {"spec_version": "2.4", "version": "3.0"},
+                    "scheme": self.scheme,
+                    "http_version": event.http_version,
+                    "path": unquote(path.decode("latin-1")),
+                    "raw_path": path,
+                    "query_string": query_string,
+                    "root_path": self.config.root_path,
+                    "headers": event.headers,
+                    "client": self.client,
+                    "server": self.server,
+                    "state": event.state.copy(),  # type: ignore[typeddict-item]
+                    "subprotocols": self.handshake.subprotocols or [],
+                    "extensions": {
+                        "websocket.http.response": {},
+                        "websocket.multiframe": {},
+                        "websocket.http.response.trailers": {},
+                    },
+                }
+                if event.http_version == "1.1" and self.context.can_sendfile(self.scheme == "wss"):
+                    self.scope["extensions"]["websocket.http.response.zerocopysend"] = {}
+                if self.scheme == "wss" and self.tls:
+                    self.scope["extensions"]["tls"] = self.tls
+
+                if not valid_server_name(self.config, event.headers):
+                    self.app_state = AppState.CLOSED
+                    await self._send_error_response(404)
+                    await self._close_stream()
+                elif not self.handshake.is_valid():
+                    self.app_state = AppState.CLOSED
+                    await self._send_error_response(400)
+                    await self._close_stream()
                 else:
-                    code = CloseReason.ABNORMAL_CLOSURE.value
-                await self.app_put({"type": "websocket.disconnect", "code": code})
+                    self.app_state = AppState.HANDSHAKE
+                    self.app_put = await self.task_group.spawn_app(
+                        self.app, self.config, self.scope, self.app_send
+                    )
+                    await self.app_put({"type": "websocket.connect"})
+            case StreamClosed(), AppState.OPEN | AppState.CLOSED:
+                self.app_state = AppState.CLOSED
+                self.closed = True
+            case StreamClosed(), AppState.CONNECTED | AppState.HANDSHAKE | AppState.RESPONSE:
+                accepted = self.app_state == AppState.CONNECTED
+                self.app_state = AppState.CLOSED
+                self.closed = True
+                if self.app_put is not None:
+                    await self.app_put(
+                        {"type": "websocket.disconnect", "code": CloseReason.ABNORMAL_CLOSURE.value}
+                    )
+                    if not accepted:
+                        await self.config.log.access(self.scope, None, time() - self.start_time)
+            case _, _:
+                original_state = self.app_state
+                self.app_state = AppState.CLOSED
+                raise UnexpectedEventError(str(original_state), str(type(event)))
 
     async def app_send(self, message: ASGISendEvent | None) -> None:
-        if message is None:  # ASGI App has finished sending messages
-            if self.closed or self._stream_closed_sent:
-                return
-            if self.state == ASGIWebsocketState.HANDSHAKE:
-                await self._send_error_response(500)
-            elif self.state == ASGIWebsocketState.CONNECTED:
-                await self._send_wsproto_event(CloseConnection(code=CloseReason.INTERNAL_ERROR))
-            await self._send_closed()
-        elif self.closed:
-            raise ClientDisconnectedError()
-        else:
-            if message["type"] == "websocket.accept" and self.state == ASGIWebsocketState.HANDSHAKE:
+        match message, self.app_state, self.closed:
+            case {"type": "websocket.accept"}, AppState.HANDSHAKE, False:
+                message = cast(WebsocketAcceptEvent, message)
+                self.app_state = AppState.CONNECTED
                 await self._accept(message)
-            elif (
-                message["type"] == "websocket.http.response.start"
-                and self.state == ASGIWebsocketState.HANDSHAKE
+            case {"type": "websocket.close"}, AppState.HANDSHAKE, False:
+                message = cast(WebsocketCloseEvent, message)
+                self.app_state = AppState.CLOSED
+                await self._send_error_response(403)
+            case {"type": "websocket.close"}, AppState.CONNECTED, False:
+                message = cast(WebsocketCloseEvent, message)
+                self.app_state = AppState.CLOSED
+                await self._send_wsproto_event(
+                    CloseConnection(
+                        code=int(message.get("code", CloseReason.NORMAL_CLOSURE)),
+                        reason=message.get("reason"),
+                    )
+                )
+                await self.send(EndData(stream_id=self.stream_id))
+            case (
+                {
+                    "type": "websocket.http.response.body"
+                    | "websocket.http.response.zerocopysend"
+                    | "websocket.http.response.trailers"
+                },
+                AppState.RESPONSE,
+                False,
             ):
+                await self._send_rejection(
+                    cast(
+                        WebsocketResponseBodyEvent
+                        | WebsocketResponseZeroCopySendEvent
+                        | WebsocketResponseTrailersEvent,
+                        message,
+                    )
+                )
+            case {"type": "websocket.http.response.start"}, AppState.HANDSHAKE, False:
+                message = cast(WebsocketResponseStartEvent, message)
+                self.app_state = AppState.RESPONSE
                 self.response = message
                 self.trailers_expected = message.get("trailers", False)
-            elif message["type"] in {
-                "websocket.http.response.body",
-                "websocket.http.response.zerocopysend",
-                "websocket.http.response.trailers",
-            } and self.state in {ASGIWebsocketState.HANDSHAKE, ASGIWebsocketState.RESPONSE}:
-                await self._send_rejection(message)
-            elif message["type"] == "websocket.send" and self.state == ASGIWebsocketState.CONNECTED:
+                headers = build_and_validate_headers(self.response.get("headers", []))
+                await self.send(
+                    Response(
+                        stream_id=self.stream_id,
+                        headers=headers,
+                        status_code=int(self.response["status"]),
+                        reason=message.get("reason", ""),
+                    )
+                )
+            case {"type": "websocket.send"}, AppState.CONNECTED, False:
+                message = cast(WebsocketSendEvent, message)
                 event: WSProtoEvent
                 if message.get("bytes") is not None:
                     event = BytesMessage(
@@ -336,27 +381,27 @@ class WSStream:
                         data=message["text"], message_finished=message.get("message_finished", True)
                     )
                 await self._send_wsproto_event(event)
-            elif (
-                message["type"] == "websocket.close" and self.state == ASGIWebsocketState.HANDSHAKE
-            ):
-                self.state = ASGIWebsocketState.HTTPCLOSED
-                await self._send_error_response(403)
-                await self._send_closed()
-            elif message["type"] == "websocket.close":
-                self.state = ASGIWebsocketState.CLOSED
-                await self._send_wsproto_event(
-                    CloseConnection(
-                        code=int(message.get("code", CloseReason.NORMAL_CLOSURE)),
-                        reason=message.get("reason"),
-                    )
-                )
-                await self._send_closed(EndData(stream_id=self.stream_id))
-            elif message["type"] == "websocket.ping" and self.state == ASGIWebsocketState.CONNECTED:
+            case {"type": "websocket.ping"}, AppState.CONNECTED, False:
                 await self._send_wsproto_event(Ping(payload=message.get("data", b"")))
-            elif message["type"] == "websocket.pong" and self.state == ASGIWebsocketState.CONNECTED:
+            case {"type": "websocket.pong"}, AppState.CONNECTED, False:
                 await self._send_wsproto_event(Pong(payload=message.get("data", b"")))
-            else:
-                raise UnexpectedMessageError(self.state, message["type"])
+            case None, AppState.HANDSHAKE, False:
+                self.app_state = AppState.CLOSED
+                await self._send_error_response(500)
+                await self._close_stream()
+            case None, AppState.CONNECTED, False:
+                self.app_state = AppState.CLOSED
+                await self._send_wsproto_event(CloseConnection(code=CloseReason.INTERNAL_ERROR))
+                await self._close_stream()
+            case None, _, _:
+                self.app_state = AppState.CLOSED
+                await self._close_stream()
+            case _, _, True:
+                raise ClientDisconnectedError()
+            case _, _, _:
+                original_state = self.app_state
+                self.app_state = AppState.CLOSED
+                raise UnexpectedMessageError(original_state, message["type"])
 
     async def _handle_events(self) -> None:
         for event in self.connection.events():
@@ -368,7 +413,7 @@ class WSStream:
                     await self._send_wsproto_event(
                         CloseConnection(code=CloseReason.MESSAGE_TOO_BIG)
                     )
-                    await self.send(StreamClosed(stream_id=self.stream_id))
+                    await self._close_stream()
                     break
 
                 if event.message_finished:
@@ -385,61 +430,7 @@ class WSStream:
             elif isinstance(event, CloseConnection):
                 if self.connection.state == ConnectionState.REMOTE_CLOSING:
                     await self._send_wsproto_event(event.response())
-                await self._send_closed()
-
-    async def _send_closed(self, *events: Event) -> None:
-        # The protocol may deliver its StreamClosed callback later, or during send().
-        if self.closed or self._stream_closed_sent:
-            return
-        self._stream_closed_sent = True
-        rejection = self.state == ASGIWebsocketState.RESPONSE
-        if rejection:
-            self.state = ASGIWebsocketState.HTTPCLOSED
-        for event in events:
-            await self.send(event)
-        if rejection:
-            await self.config.log.access(self.scope, self.response, time() - self.start_time)
-        await self.send(StreamClosed(stream_id=self.stream_id))
-
-    async def _send_error_response(self, status_code: int) -> None:
-        await self.send(
-            Response(
-                stream_id=self.stream_id,
-                status_code=status_code,
-                headers=[(b"content-length", b"0"), (b"connection", b"close")],
-            )
-        )
-        await self.send(EndBody(stream_id=self.stream_id))
-        await self.config.log.access(
-            self.scope, {"status": status_code, "headers": []}, time() - self.start_time
-        )
-
-    async def _send_wsproto_event(self, event: WSProtoEvent) -> None:
-        try:
-            data = self.connection.send(event)
-        except LocalProtocolError:
-            pass
-        else:
-            await self.send(Data(stream_id=self.stream_id, data=data))
-
-    async def _accept(self, message: WebsocketAcceptEvent) -> None:
-        self.state = ASGIWebsocketState.CONNECTED
-        status_code, headers, self.connection = self.handshake.accept(
-            message.get("subprotocol"), message.get("headers", [])
-        )
-        await self.send(
-            Response(
-                stream_id=self.stream_id,
-                status_code=status_code,
-                headers=headers,
-                reason="Switching Protocols" if status_code == 101 else "",
-            )
-        )
-        await self.config.log.access(
-            self.scope, {"status": status_code, "headers": []}, time() - self.start_time
-        )
-        if self.config.websocket_ping_interval is not None:
-            self.task_group.spawn(self._send_pings)
+                await self._close_stream()
 
     async def _send_rejection(
         self,
@@ -447,18 +438,6 @@ class WSStream:
         | WebsocketResponseZeroCopySendEvent
         | WebsocketResponseTrailersEvent,
     ) -> None:
-        if self.state == ASGIWebsocketState.HANDSHAKE:
-            headers = build_and_validate_headers(self.response["headers"])
-            reason = self.response.get("reason", "")
-            await self.send(
-                Response(
-                    stream_id=self.stream_id,
-                    status_code=int(self.response["status"]),
-                    headers=headers,
-                    reason=reason,
-                )
-            )
-            self.state = ASGIWebsocketState.RESPONSE
         if message["type"] == "websocket.http.response.trailers":
             # Both h11 and h2 require a single final block of trailers.
             self._trailer_headers.extend(build_and_validate_headers(message.get("headers", [])))
@@ -478,12 +457,71 @@ class WSStream:
                         count=message.get("count"),
                     )
                 )
-            else:
-                await self.send(Body(stream_id=self.stream_id, data=bytes(message.get("body", b""))))
+            elif message.get("body", b""):
+                await self.send(
+                    Body(stream_id=self.stream_id, data=bytes(message.get("body", b"")))
+                )
         if not message.get("more_body", False) and not self.trailers_expected:
             await self._send_closed(EndBody(stream_id=self.stream_id))
 
+    async def _close_stream(self) -> None:
+        if self.closed or self._stream_closed_sent:
+            return
+        self._stream_closed_sent = True
+        await self.send(StreamClosed(stream_id=self.stream_id))
+
+    async def _send_error_response(self, status_code: int) -> None:
+        self.response = {
+            "type": "websocket.http.response.start",
+            "status": status_code,
+            "headers": [],
+        }
+        await self.send(
+            Response(
+                stream_id=self.stream_id,
+                status_code=status_code,
+                headers=[(b"content-length", b"0"), (b"connection", b"close")],
+            )
+        )
+        await self._send_closed(EndBody(stream_id=self.stream_id))
+
+    async def _send_closed(self, *events: Event) -> None:
+        self.app_state = AppState.CLOSED
+        for event in events:
+            await self.send(event)
+        await self.config.log.access(self.scope, self.response, time() - self.start_time)
+
+    async def _send_wsproto_event(self, event: WSProtoEvent) -> None:
+        try:
+            data = self.connection.send(event)
+        except LocalProtocolError:
+            pass
+        else:
+            await self.send(Data(stream_id=self.stream_id, data=data))
+
+    async def _accept(self, message: WebsocketAcceptEvent) -> None:
+        status_code, headers, self.connection = self.handshake.accept(
+            message.get("subprotocol"), message.get("headers", [])
+        )
+        await self.send(
+            Response(
+                stream_id=self.stream_id,
+                status_code=status_code,
+                headers=headers,
+                reason="Switching Protocols" if status_code == 101 else "",
+            )
+        )
+        await self.config.log.access(
+            self.scope, {"status": status_code, "headers": []}, time() - self.start_time
+        )
+        if self.config.websocket_ping_interval is not None:
+            self.task_group.spawn(self._send_pings)
+
     async def _send_pings(self) -> None:
-        while not self.closed and not self._stream_closed_sent:
+        while (
+            self.app_state == AppState.CONNECTED
+            and not self.closed
+            and not self._stream_closed_sent
+        ):
             await self._send_wsproto_event(Ping())
             await self.context.sleep(self.config.websocket_ping_interval)

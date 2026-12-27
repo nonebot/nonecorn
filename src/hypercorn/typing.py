@@ -74,6 +74,11 @@ class HTTPRequestEvent(TypedDict):
     more_body: bool
 
 
+class HTTPRequestTrailersEvent(TypedDict):
+    type: Literal["http.request.trailers"]
+    headers: list[tuple[bytes, bytes]]
+
+
 class HTTPResponseStartEvent(TypedDict):
     type: Literal["http.response.start"]
     status: int
@@ -220,6 +225,7 @@ class LifespanShutdownFailedEvent(TypedDict):
 
 ASGIReceiveEvent = (
     HTTPRequestEvent
+    | HTTPRequestTrailersEvent
     | HTTPDisconnectEvent
     | WebsocketConnectEvent
     | WebsocketReceiveEvent

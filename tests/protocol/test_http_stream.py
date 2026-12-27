@@ -22,7 +22,7 @@ from hypercorn.protocol.events import (
     TrailerHeadersSend,
     ZeroCopySend,
 )
-from hypercorn.protocol.http_stream import ASGIHTTPState, HTTPStream
+from hypercorn.protocol.http_stream import AppState, HTTPStream
 from hypercorn.typing import (
     ConnectionState,
     HTTPResponseBodyEvent,
@@ -117,6 +117,7 @@ async def test_handle_request_http_2(stream: HTTPStream) -> None:
 
 @pytest.mark.asyncio
 async def test_handle_body(stream: HTTPStream) -> None:
+    stream.app_state = AppState.RESPONSE
     await stream.handle(Body(stream_id=1, data=b"data"))
     stream.app_put.assert_called()  # type: ignore
     assert stream.app_put.call_args_list == [  # type: ignore
@@ -126,6 +127,7 @@ async def test_handle_body(stream: HTTPStream) -> None:
 
 @pytest.mark.asyncio
 async def test_handle_end_body(stream: HTTPStream) -> None:
+    stream.app_state = AppState.RESPONSE
     stream.app_put = AsyncMock()
     await stream.handle(EndBody(stream_id=1))
     stream.app_put.assert_called()
@@ -166,17 +168,16 @@ async def test_send_response(stream: HTTPStream) -> None:
     await stream.app_send(
         cast(HTTPResponseStartEvent, {"type": "http.response.start", "status": 200, "headers": []})
     )
-    assert stream.state == ASGIHTTPState.RESPONSE
+    assert stream.app_state == AppState.RESPONSE
     await stream.app_send(
         cast(HTTPResponseBodyEvent, {"type": "http.response.body", "body": b"Body"})
     )
-    assert stream.state == ASGIHTTPState.CLOSED  # type: ignore
+    assert stream.app_state == AppState.CLOSED  # type: ignore
     stream.send.assert_called()
     assert stream.send.call_args_list == [
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Body(stream_id=1, data=b"Body")),
         call(EndBody(stream_id=1)),
-        call(StreamClosed(stream_id=1)),
     ]
     stream.config._log.access.assert_called()
 
@@ -203,6 +204,7 @@ async def test_invalid_server_name(stream: HTTPStream) -> None:
             )
         ),
         call(EndBody(stream_id=1)),
+        call(StreamClosed(stream_id=1)),
     ]
     # This shouldn't error
     await stream.handle(Body(stream_id=1, data=b"Body"))
@@ -210,6 +212,7 @@ async def test_invalid_server_name(stream: HTTPStream) -> None:
 
 @pytest.mark.asyncio
 async def test_send_push(stream: HTTPStream, http_scope: HTTPScope) -> None:
+    stream.app_state = AppState.REQUEST
     stream.scope = http_scope
     stream.stream_id = 1
     await stream.app_send({"type": "http.response.push", "path": "/push", "headers": []})
@@ -229,6 +232,7 @@ async def test_send_push(stream: HTTPStream, http_scope: HTTPScope) -> None:
 
 @pytest.mark.asyncio
 async def test_send_early_hint(stream: HTTPStream, http_scope: HTTPScope) -> None:
+    stream.app_state = AppState.REQUEST
     stream.scope = http_scope
     stream.stream_id = 1
     await stream.app_send(
@@ -268,6 +272,9 @@ async def test_send_trailers(stream: HTTPStream, te: bytes) -> None:
         cast(HTTPResponseBodyEvent, {"type": "http.response.body", "body": b"Body"})
     )
     await stream.app_send({"type": "http.response.trailers", "headers": [(b"X", b"V")]})
+    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    await stream.app_send(None)
+    await stream.app_send(None)
     assert stream.send.call_args_list == [  # type: ignore
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Body(stream_id=1, data=b"Body")),
@@ -290,6 +297,9 @@ async def test_send_trailers_only(stream: HTTPStream) -> None:
     )
     headers = [(b"grpc-status", b"0")]
     await stream.app_send({"type": "http.response.trailers", "headers": headers})
+    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    await stream.app_send(None)
+    await stream.app_send(None)
     assert stream.send.call_args_list == [  # type: ignore
         call(Response(stream_id=1, headers=headers, status_code=200, end_stream=True)),
         call(StreamClosed(stream_id=1)),
@@ -322,7 +332,6 @@ async def test_send_trailers_ignored(stream: HTTPStream) -> None:
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Body(stream_id=1, data=b"Body")),
         call(EndBody(stream_id=1)),
-        call(StreamClosed(stream_id=1)),
     ]
 
 
@@ -336,11 +345,11 @@ async def test_close_during_final_trailers(stream: HTTPStream, version: str) -> 
         {"type": "http.response.start", "status": 200, "headers": [], "trailers": True}
     )
     await stream.app_send({"type": "http.response.body", "body": b"data", "more_body": False})
-    assert stream.state == ASGIHTTPState.RESPONSE
+    assert stream.app_state == AppState.TRAILERS
 
     async def disconnect(event: Event) -> None:
         if isinstance(event, TrailerHeadersSend):
-            assert stream.state == ASGIHTTPState.CLOSED
+            assert stream.app_state == AppState.CLOSED
             await stream.handle(StreamClosed(stream_id=1))
 
     send = AsyncMock(side_effect=disconnect)
@@ -350,7 +359,6 @@ async def test_close_during_final_trailers(stream: HTTPStream, version: str) -> 
     await stream.app_send(None)
     assert send.await_args_list == [
         call(TrailerHeadersSend(stream_id=1, headers=headers)),
-        call(StreamClosed(stream_id=1)),
     ]
     stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
 
@@ -372,6 +380,9 @@ async def test_split_trailers(stream: HTTPStream, version: str) -> None:
     )
     stream.send.assert_awaited_once_with(Response(1, [], 200))
     await stream.app_send({"type": "http.response.trailers", "headers": last})
+    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    await stream.app_send(None)
+    await stream.app_send(None)
     assert stream.send.await_args_list == [
         call(Response(1, [], 200)),
         call(TrailerHeadersSend(1, first + last)),
@@ -392,6 +403,9 @@ async def test_split_trailers_only(stream: HTTPStream, version: str) -> None:
     )
     stream.send.assert_not_awaited()
     await stream.app_send({"type": "http.response.trailers", "headers": last})
+    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    await stream.app_send(None)
+    await stream.app_send(None)
     assert stream.send.await_args_list == [
         call(Response(1, first + last, 200, end_stream=True)),
         call(StreamClosed(1)),
@@ -478,17 +492,20 @@ async def test_send_app_error(stream: HTTPStream) -> None:
 @pytest.mark.parametrize(
     "state, message_type",
     [
-        (ASGIHTTPState.REQUEST, "not_a_real_type"),
-        (ASGIHTTPState.RESPONSE, "http.response.start"),
-        (ASGIHTTPState.CLOSED, "http.response.start"),
-        (ASGIHTTPState.CLOSED, "http.response.body"),
+        (AppState.REQUEST, "not_a_real_type"),
+        (AppState.RESPONSE, "http.response.start"),
+        (AppState.TRAILERS, "http.response.start"),
+        (AppState.CLOSED, "http.response.start"),
+        (AppState.CLOSED, "http.response.body"),
+        (AppState.CLOSED, "http.response.trailers"),
     ],
 )
 @pytest.mark.asyncio
 async def test_send_invalid_message_given_state(
-    stream: HTTPStream, state: ASGIHTTPState, message_type: str
+    stream: HTTPStream, state: AppState, http_scope: HTTPScope, message_type: str
 ) -> None:
-    stream.state = state
+    stream.app_state = state
+    stream.scope = http_scope
     with pytest.raises(UnexpectedMessageError):
         await stream.app_send({"type": message_type})  # type: ignore
 
@@ -510,7 +527,7 @@ async def test_send_invalid_message(
     body: Any,
 ) -> None:
     stream.scope = http_scope
-    stream.state = ASGIHTTPState.REQUEST
+    stream.app_state = AppState.REQUEST
     with pytest.raises((TypeError, ValueError)):
         await stream.app_send(
             cast(

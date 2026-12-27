@@ -188,6 +188,22 @@ async def test_protocol_send_end_data(protocol: H11Protocol) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        b"Content-Length: 10\r\n",
+        b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        b"Sec-WebSocket-Key: UnQ3lpJAH6j2PslA993iKQ==\r\n",
+    ],
+)
+async def test_eof_during_upload_or_websocket(protocol: H11Protocol, headers: bytes) -> None:
+    await protocol.handle(RawData(b"GET / HTTP/1.1\r\nHost: hypercorn\r\n" + headers + b"\r\n"))
+    assert protocol.stream is not None
+    await protocol.handle(RawData(b""))
+    assert protocol.stream is None
+
+
+@pytest.mark.asyncio
 async def test_protocol_handle_closed(protocol: H11Protocol) -> None:
     await protocol.handle(
         RawData(data=b"GET / HTTP/1.1\r\nHost: hypercorn\r\nConnection: close\r\n\r\n")

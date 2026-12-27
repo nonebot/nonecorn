@@ -226,67 +226,66 @@ class H2Protocol:
             await buffer.close()
 
     async def handle(self, event: Event) -> None:
-        if isinstance(event, RawData):
-            try:
-                events = self.connection.receive_data(event.data)
-            except h2.exceptions.ProtocolError:
-                await self._flush()
-                await self.send(Closed())
-            else:
-                await self._handle_events(events)
-        elif isinstance(event, Closed):
-            self.closed = True
-            for stream_id in list(self.stream_buffers):
-                await self._close_buffer(stream_id)
-            stream_ids = list(self.streams.keys())
-            for stream_id in stream_ids:
-                await self._close_stream(stream_id)
-            await self.has_data.set()
+        match event:
+            case Closed():
+                await self._close(send_goaway=False)
+            case RawData(data=b""):
+                await self._close()
+            case RawData():
+                try:
+                    events = self.connection.receive_data(event.data)
+                except h2.exceptions.ProtocolError:
+                    # h2 may have queued an error GOAWAY. Do not send another on a closed socket.
+                    await self._flush()
+                    await self.send(Closed())
+                    await self._close(send_goaway=False)
+                else:
+                    await self._handle_events(events)
 
     async def stream_send(self, event: StreamEvent) -> None:
         try:
-            if isinstance(event, (InformationalResponse, Response)):
-                end_stream = isinstance(event, Response) and event.end_stream
-                self.connection.send_headers(
-                    event.stream_id,
-                    [(b":status", b"%d" % event.status_code)]
-                    + event.headers
-                    + self.config.response_headers("h2"),
-                    end_stream=end_stream,
-                )
-                await self._flush()
-                if end_stream:
-                    await self._close_buffer(event.stream_id)
-            elif isinstance(event, (Body, Data)):
-                buffer = self.stream_buffers[event.stream_id]
-                self.priority.unblock(event.stream_id)
-                await self.has_data.set()
-                await buffer.push(event.data)
-                if event.flush:
-                    await buffer.drain()
-            elif isinstance(event, StreamZeroCopySend):
-                pass  # https://github.com/python-hyper/h2/issues/236
-            elif isinstance(event, (EndBody, EndData, TrailerHeadersSend)):
-                buffer = self.stream_buffers[event.stream_id]
-                if isinstance(event, (EndBody, TrailerHeadersSend)):
-                    buffer.trailers.extend(event.headers)
-                if isinstance(event, TrailerHeadersSend) and not event.end_stream:
-                    return
-                buffer.set_complete()
-                self.priority.unblock(event.stream_id)
-                await self.has_data.set()
-                await buffer.wait_closed()
-            elif isinstance(event, StreamClosed):
-                await self._close_stream(event.stream_id)
-                idle = len(self.streams) == 0 or all(
-                    stream.idle for stream in self.streams.values()
-                )
-                if idle and self.context.terminated.is_set():
-                    self.connection.close_connection()
+            match event:
+                case InformationalResponse() | Response():
+                    end_stream = isinstance(event, Response) and event.end_stream
+                    self.connection.send_headers(
+                        event.stream_id,
+                        [(b":status", b"%d" % event.status_code)]
+                        + event.headers
+                        + self.config.response_headers("h2"),
+                        end_stream=end_stream,
+                    )
                     await self._flush()
-                await self.send(Updated(idle=idle))
-            elif isinstance(event, Request):
-                await self._create_server_push(event.stream_id, event.raw_path, event.headers)
+                    if end_stream:
+                        await self._close_buffer(event.stream_id)
+                case Body() | Data():
+                    buffer = self.stream_buffers[event.stream_id]
+                    self.priority.unblock(event.stream_id)
+                    await self.has_data.set()
+                    await buffer.push(event.data)
+                    if event.flush:
+                        await buffer.drain()
+                case StreamZeroCopySend():
+                    pass  # https://github.com/python-hyper/h2/issues/236
+                case EndBody() | EndData() | TrailerHeadersSend():
+                    buffer = self.stream_buffers[event.stream_id]
+                    if isinstance(event, (EndBody, TrailerHeadersSend)):
+                        buffer.trailers.extend(event.headers)
+                    if isinstance(event, TrailerHeadersSend) and not event.end_stream:
+                        return
+                    buffer.set_complete()
+                    self.priority.unblock(event.stream_id)
+                    await self.has_data.set()
+                    await buffer.wait_closed()
+                case Request():
+                    await self._create_server_push(event.stream_id, event.raw_path, event.headers)
+                case StreamClosed():
+                    await self._close_stream(event.stream_id)
+                    idle = len(self.streams) == 0 or all(
+                        stream.idle for stream in self.streams.values()
+                    )
+                    await self.send(Updated(idle=idle))
+                    if idle and self.context.terminated.is_set():
+                        await self._close()
         except (
             BufferCompleteError,
             KeyError,
@@ -347,12 +346,13 @@ class H2Protocol:
                     for stream_id in self.connection.streams:
                         self.connection.acknowledge_received_data(0, stream_id)
             elif isinstance(event, h2.events.ConnectionTerminated):
-                self._pending_windows.clear()
+                await self._close()
                 await self.send(Closed())
             elif isinstance(event, h2.events.TrailersReceived):
-                await self.streams[event.stream_id].handle(
-                    TrailerHeadersSend(stream_id=event.stream_id, headers=event.headers)
-                )
+                if event.stream_id in self.streams:  # An early response may have closed the stream
+                    await self.streams[event.stream_id].handle(
+                        TrailerHeadersSend(stream_id=event.stream_id, headers=event.headers)
+                    )
         # Zero advertises that clients must wait for per-stream credit. Grant
         # it once headers are accepted and the initial SETTINGS is acknowledged.
         # Process the whole batch first to exclude ended or reset streams.
@@ -488,3 +488,19 @@ class H2Protocol:
             stream = self.streams.pop(stream_id)
             await stream.handle(StreamClosed(stream_id=stream_id))
             await self.has_data.set()
+
+    async def _close(self, *, send_goaway: bool = True) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self._pending_windows.clear()
+        if send_goaway:
+            self.connection.close_connection()
+        for stream_id in list(self.stream_buffers):
+            await self._close_buffer(stream_id)
+        stream_ids = list(self.streams.keys())
+        for stream_id in stream_ids:
+            await self._close_stream(stream_id)
+        await self.has_data.set()
+        if send_goaway:
+            await self._flush()

@@ -5,7 +5,14 @@ from unittest.mock import AsyncMock, call, Mock, patch
 
 import pytest
 from h2.connection import H2Connection
-from h2.events import ConnectionTerminated, DataReceived, StreamEnded, StreamReset, TrailersReceived
+from h2.events import (
+    ConnectionTerminated,
+    DataReceived,
+    ResponseReceived,
+    StreamEnded,
+    StreamReset,
+    TrailersReceived,
+)
 from h2.settings import SettingCodes
 
 from hypercorn.asyncio.worker_context import EventWrapper, WorkerContext
@@ -205,6 +212,27 @@ async def test_zero_initial_window(before_ack: bool) -> None:
 
 
 @pytest.mark.asyncio
+async def test_eof_stops_send_task() -> None:
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        Mock(),
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        AsyncMock(),
+    )
+    await protocol.initiate()
+    task = asyncio.create_task(protocol.send_task())
+    await asyncio.sleep(0)
+    await protocol.handle(RawData(b""))
+    await asyncio.wait_for(task, 1)
+    assert protocol.closed
+
+
+@pytest.mark.asyncio
 async def test_protocol_handle_protocol_error() -> None:
     protocol = H2Protocol(
         Mock(),
@@ -219,7 +247,8 @@ async def test_protocol_handle_protocol_error() -> None:
     )
     await protocol.handle(RawData(data=b"broken nonsense\r\n\r\n"))
     protocol.send.assert_awaited()  # type: ignore
-    assert protocol.send.call_args_list == [call(Closed())]  # type: ignore
+    assert protocol.send.call_args_list[-1] == call(Closed())  # type: ignore
+    assert protocol.closed
 
 
 @pytest.mark.asyncio
@@ -275,6 +304,58 @@ async def test_protocol_keep_alive_max_requests() -> None:
     protocol.send.assert_awaited()  # type: ignore
     events = client.receive_data(protocol.send.call_args_list[1].args[0].data)  # type: ignore
     assert isinstance(events[-1], ConnectionTerminated)
+
+
+@pytest.mark.asyncio
+async def test_grpc_trailers_only_end_on_headers() -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    client.send_headers(
+        1,
+        [
+            (":method", "POST"),
+            (":path", "/"),
+            (":authority", "hypercorn"),
+            (":scheme", "https"),
+            ("content-type", "application/grpc"),
+            ("te", "trailers"),
+        ],
+        end_stream=True,
+    )
+    received = []
+
+    async def send(event: Event) -> None:
+        if isinstance(event, RawData):
+            received.extend(client.receive_data(event.data))
+
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        AsyncMock(),
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        send,
+    )
+    await protocol.handle(RawData(client.data_to_send()))
+    received.clear()
+    stream = protocol.streams[1]
+    await stream.app_send(
+        {
+            "type": "http.response.trailers",
+            "headers": [(b"content-type", b"application/grpc")],
+            "more_trailers": True,
+        }
+    )
+    assert not received
+    await stream.app_send({"type": "http.response.trailers", "headers": [(b"grpc-status", b"7")]})
+    await stream.app_send(None)
+    assert [type(frame) for frame in received] == [ResponseReceived, StreamEnded]
+    assert received[0].stream_ended is received[1]
+    assert (b"grpc-status", b"7") in received[0].headers
+    assert not protocol.streams and not protocol.stream_buffers
 
 
 @pytest.mark.asyncio
@@ -393,7 +474,8 @@ async def test_protocol_early_response() -> None:
         )
         await protocol.stream_send(EndBody(stream_id=stream_id))
         await protocol.stream_send(StreamClosed(stream_id=stream_id))
-        client.send_data(stream_id, b"Hello", end_stream=True)
+        client.send_data(stream_id, b"Hello")
+        client.send_headers(stream_id, [(b"x-trailer", b"value")], end_stream=True)
         protocol.send.assert_awaited()  # type: ignore
         await protocol.handle(RawData(data=client.data_to_send()))
         protocol.send.assert_awaited()  # type: ignore
