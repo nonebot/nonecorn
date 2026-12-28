@@ -244,7 +244,7 @@ class H11Protocol:
             if sanitised_name == "upgrade":
                 upgrade_value = value.decode("latin1").strip()
             elif sanitised_name == "connection":
-                connection_tokens = {token.lower() for token in split_list_header(value)}
+                connection_tokens.update(token.lower() for token in split_list_header(value))
 
         if (
             b"upgrade" in connection_tokens

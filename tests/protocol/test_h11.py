@@ -16,6 +16,7 @@ from hypercorn.events import Closed, RawData, Updated
 from hypercorn.protocol.events import Body, Data, EndBody, EndData, Request, Response, StreamClosed
 from hypercorn.protocol.h11 import H2CProtocolRequiredError, H2ProtocolAssumedError, H11Protocol
 from hypercorn.protocol.http_stream import HTTPStream
+from hypercorn.protocol.ws_stream import WSStream
 from hypercorn.typing import ConnectionState, Event as IOEvent
 
 BASIC_HEADERS = [("Host", "hypercorn"), ("Connection", "close")]
@@ -370,6 +371,36 @@ async def test_protocol_handle_max_incomplete(monkeypatch: MonkeyPatch) -> None:
         call(RawData(data=b"")),
         call(Closed()),
     ]
+
+
+@pytest.mark.asyncio
+async def test_websocket_upgrade_with_repeated_headers(protocol: H11Protocol) -> None:
+    protocol.context.can_sendfile.return_value = True  # type: ignore
+    await protocol.handle(
+        RawData(
+            b"GET / HTTP/1.1\r\nHost: test\r\n"
+            b"Connection: Upgrade\r\nConnection: keep-alive\r\nUpgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: UnQ3lpJAH6j2PslA993iKQ==\r\n"
+            b"Sec-WebSocket-Protocol: chat, events\r\nSec-WebSocket-Protocol: other\r\n"
+            b"Sec-WebSocket-Extensions: permessage-deflate\r\n"
+            b"Sec-WebSocket-Extensions: unknown\r\n\r\n"
+        )
+    )
+    stream = protocol.stream
+    assert isinstance(stream, WSStream)
+    assert stream.scope["subprotocols"] == ["chat", "events", "other"]
+    assert stream.handshake.extensions == ["permessage-deflate", "unknown"]
+    assert {
+        "websocket.http.response",
+        "websocket.multiframe",
+        "websocket.http.response.trailers",
+        "websocket.http.response.zerocopysend",
+    } <= stream.scope["extensions"].keys()
+    await stream.app_send({"type": "websocket.accept", "subprotocol": "chat", "headers": []})
+    response = protocol.send.await_args.args[0].data.lower()  # type: ignore
+    assert response.startswith(b"http/1.1 101 ")
+    assert b"sec-websocket-protocol: chat\r\n" in response
+    assert b"sec-websocket-extensions: permessage-deflate" in response
 
 
 @pytest.mark.asyncio
