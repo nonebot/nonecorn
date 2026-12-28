@@ -229,7 +229,7 @@ class WSStream:
         self.stream_id = stream_id
         self.tls = tls
 
-        self.connection: Connection
+        self.connection: Connection | None = None
         self.handshake: Handshake
         self.trailers_expected: bool = False
         self._trailer_headers: list[tuple[bytes, bytes]] = []
@@ -241,6 +241,7 @@ class WSStream:
     async def handle(self, event: Event) -> None:
         match event, self.app_state:
             case Body() | Data(), AppState.CONNECTED:
+                assert self.connection is not None
                 self.connection.receive_data(event.data)
                 await self._handle_events()
             case EndBody(), _:
@@ -260,7 +261,7 @@ class WSStream:
                 path, _, query_string = event.raw_path.partition(b"?")
                 self.scope = {
                     "type": "websocket",
-                    "asgi": {"spec_version": "2.4", "version": "3.0"},
+                    "asgi": {"spec_version": "2.5", "version": "3.0"},
                     "scheme": self.scheme,
                     "http_version": event.http_version,
                     "path": unquote(path.decode("latin-1")),
@@ -306,7 +307,11 @@ class WSStream:
                 self.closed = True
                 if self.app_put is not None:
                     await self.app_put(
-                        {"type": "websocket.disconnect", "code": CloseReason.ABNORMAL_CLOSURE.value}
+                        {
+                            "type": "websocket.disconnect",
+                            "code": CloseReason.ABNORMAL_CLOSURE.value,
+                            "reason": None,
+                        }
                     )
                     if not accepted:
                         await self.config.log.access(self.scope, None, time() - self.start_time)
@@ -404,33 +409,44 @@ class WSStream:
                 raise UnexpectedMessageError(original_state, message["type"])
 
     async def _handle_events(self) -> None:
+        assert self.connection is not None and self.app_put is not None
         for event in self.connection.events():
-            if isinstance(event, Message):
-                try:
-                    self.buffer.extend(event)
-                except FrameTooLargeError:
-                    self.buffer.clear()
-                    await self._send_wsproto_event(
-                        CloseConnection(code=CloseReason.MESSAGE_TOO_BIG)
-                    )
+            match event:
+                case CloseConnection():
+                    if self.connection.state == ConnectionState.REMOTE_CLOSING:
+                        # Sending the reply can synchronously trigger StreamClosed.
+                        self.app_state = AppState.CLOSED
+                        await self._send_wsproto_event(event.response())
+                        await self.app_put(
+                            {
+                                "type": "websocket.disconnect",
+                                "code": event.code,
+                                "reason": event.reason,
+                            }
+                        )
                     await self._close_stream()
                     break
-
-                if event.message_finished:
-                    await self.app_put(self.buffer.to_message())
-                    self.buffer.clear()
-            elif isinstance(event, Ping):
-                if self.config.handle_ws_ping:
-                    await self._send_wsproto_event(event.response())
-                else:
-                    await self.app_put({"type": "websocket.ping", "data": event.payload})
-            elif isinstance(event, Pong):
-                if not self.config.handle_ws_ping:
-                    await self.app_put({"type": "websocket.pong", "data": event.payload})
-            elif isinstance(event, CloseConnection):
-                if self.connection.state == ConnectionState.REMOTE_CLOSING:
-                    await self._send_wsproto_event(event.response())
-                await self._close_stream()
+                case Message():
+                    try:
+                        self.buffer.extend(event)
+                    except FrameTooLargeError:
+                        self.buffer.clear()
+                        await self._send_wsproto_event(
+                            CloseConnection(code=CloseReason.MESSAGE_TOO_BIG)
+                        )
+                        await self._close_stream()
+                        break
+                    if event.message_finished:
+                        await self.app_put(self.buffer.to_message())
+                        self.buffer.clear()
+                case Ping():
+                    if self.config.handle_ws_ping:
+                        await self._send_wsproto_event(event.response())
+                    else:
+                        await self.app_put({"type": "websocket.ping", "data": event.payload})
+                case Pong():
+                    if not self.config.handle_ws_ping:
+                        await self.app_put({"type": "websocket.pong", "data": event.payload})
 
     async def _send_rejection(
         self,
@@ -492,6 +508,7 @@ class WSStream:
         await self.config.log.access(self.scope, self.response, time() - self.start_time)
 
     async def _send_wsproto_event(self, event: WSProtoEvent) -> None:
+        assert self.connection is not None
         try:
             data = self.connection.send(event)
         except LocalProtocolError:
