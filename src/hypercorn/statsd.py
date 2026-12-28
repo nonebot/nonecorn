@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import socket
 from typing import Any, TYPE_CHECKING
 
 from .logging import Logger
@@ -19,6 +20,21 @@ HISTOGRAM_TYPE = "histogram"
 class StatsdLogger(Logger):
     def __init__(self, config: Config) -> None:
         super().__init__(config)
+        address = config.statsd_host
+        self.unix_socket: socket.socket | None = None
+        self.address: tuple[str, int] | str
+        if isinstance(address, tuple):
+            self.address = address
+        elif address is not None and ":" in address and not address.startswith(("unix:", "/")):
+            host, port = address.rsplit(":", 1)
+            self.address = (host.strip("[]"), int(port))
+        elif address:
+            # uvloop's datagram transport only accepts IP endpoints.
+            self.address = address.removeprefix("unix://").removeprefix("unix:")
+            self.unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self.unix_socket.setblocking(False)
+        else:
+            raise ValueError("statsd_host is required")
         self.dogstatsd_tags = config.dogstatsd_tags
         self.prefix = config.statsd_prefix
         if len(self.prefix) and self.prefix[-1] != ".":
@@ -90,7 +106,15 @@ class StatsdLogger(Logger):
     async def _send(self, message: str) -> None:
         if self.dogstatsd_tags:
             message = f"{message}|#{self.dogstatsd_tags}"
-        await self._socket_send(message.encode("ascii"))
+        data = message.encode("ascii")
+        try:
+            if self.unix_socket is not None:
+                self.unix_socket.sendto(data, self.address)
+            else:
+                await self._socket_send(data)
+        except OSError:
+            # A missing or overloaded metrics receiver must not fail the request.
+            await super().warning("Failed to send StatsD metric", exc_info=True)
 
     async def _socket_send(self, message: bytes) -> None:
         raise NotImplementedError()

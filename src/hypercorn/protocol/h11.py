@@ -211,7 +211,8 @@ class H11Protocol:
             else:
                 if isinstance(event, h11.Request):
                     await self.send(Updated(idle=False))
-                    await self._check_protocol(event)
+                    if not await self._check_protocol(event):
+                        break
                     await self._create_stream(event)
                 elif event is h11.PAUSED:
                     await self.can_read.clear()
@@ -317,8 +318,10 @@ class H11Protocol:
 
     async def _maybe_recycle(self) -> None:
         if self.context.terminated.is_set():
-            await self.can_read.set()
-            await self.send(Closed())
+            # EndOfMessage may be the end of an upload with a response still pending.
+            if self.stream is None:
+                await self.can_read.set()
+                await self.send(Closed())
         elif self.connection.our_state is h11.DONE and self.connection.their_state is h11.DONE:
             try:
                 self.connection.start_next_cycle()
@@ -341,7 +344,20 @@ class H11Protocol:
             await self.stream.handle(StreamClosed(stream_id=STREAM_ID))
             self.stream = None
 
-    async def _check_protocol(self, event: h11.Request) -> None:
+    async def _check_protocol(self, event: h11.Request) -> bool:
+        mode = "off" if self.ssl else self.config.http2_cleartext_mode(self.client)
+        preface = event.method == b"PRI" and event.target == b"*" and event.http_version == b"2.0"
+        if preface and mode in {"both", "prior-knowledge"}:
+            raise H2ProtocolAssumedError(
+                b"PRI * HTTP/2.0\r\n\r\n" + self.connection.trailing_data[0]
+            )
+        if preface or mode == "prior-knowledge":
+            await self._send_error_response(400)
+            await self.send(Closed())
+            return False
+        if mode not in {"both", "upgrade"}:
+            return True
+
         upgrade_value = ""
         has_body = False
         connection_tokens: set[bytes] = set()
@@ -350,10 +366,12 @@ class H11Protocol:
             sanitised_name = name.decode("latin1").strip().lower()
             if sanitised_name == "upgrade":
                 upgrade_value = value.decode("latin1").strip()
-            elif sanitised_name in {"content-length", "transfer-encoding"}:
+            elif sanitised_name == "transfer-encoding" or (
+                sanitised_name == "content-length" and int(value) != 0
+            ):
                 has_body = True
             elif sanitised_name == "connection":
-                connection_tokens = {token.lower() for token in split_list_header(value)}
+                connection_tokens.update(token.lower() for token in split_list_header(value))
             elif sanitised_name == "http2-settings":
                 settings_headers += 1
 
@@ -377,7 +395,4 @@ class H11Protocol:
                 )
             )
             raise H2CProtocolRequiredError(self.connection.trailing_data[0], event)
-        elif event.method == b"PRI" and event.target == b"*" and event.http_version == b"2.0":
-            raise H2ProtocolAssumedError(
-                b"PRI * HTTP/2.0\r\n\r\n" + self.connection.trailing_data[0]
-            )
+        return True

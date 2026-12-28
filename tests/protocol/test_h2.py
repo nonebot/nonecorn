@@ -74,6 +74,137 @@ async def test_stream_buffer_complete() -> None:
 
 
 @pytest.mark.asyncio
+async def test_initial_http2_limits() -> None:
+    config = Config.from_mapping(
+        h2_max_concurrent_streams=17,
+        h2_max_header_list_size=32001,
+        h2_max_inbound_frame_size=32769,
+        h2_initial_window_size=131072,
+    )
+    send = AsyncMock()
+    protocol = H2Protocol(
+        Mock(), config, WorkerContext(None), Mock(), ConnectionState({}), False, None, None, send
+    )
+    client = H2Connection()
+    client.initiate_connection()
+    await protocol.initiate()
+    client.receive_data(send.call_args.args[0].data)
+    assert client.remote_settings.max_concurrent_streams == 17
+    assert client.remote_settings.max_header_list_size == 32001
+    assert client.max_outbound_frame_size == 32769
+    assert client.remote_settings.initial_window_size == 131072
+    connection = protocol.connection
+    connection.receive_data(client.data_to_send())
+    assert connection.decoder.max_header_list_size == 32001
+    assert connection.max_inbound_frame_size == 32769
+    client.send_headers(
+        1, [(":method", "POST"), (":path", "/"), (":authority", "test"), (":scheme", "http")]
+    )
+    client.send_data(1, b"a" * 32769, end_stream=True)
+    connection.receive_data(client.data_to_send())
+    assert connection.streams[1].inbound_flow_control_window == 131072 - 32769
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upgrade", [False, True])
+async def test_reduced_window_before_settings_ack(upgrade: bool) -> None:
+    send = AsyncMock()
+    protocol = H2Protocol(
+        Mock(),
+        Config.from_mapping(h2_initial_window_size=16384),
+        WorkerContext(None),
+        Mock(),
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        send,
+    )
+    client = H2Connection()
+    if upgrade:
+        await protocol.initiate(settings=client.initiate_upgrade_connection())
+        stream_id = 3
+    else:
+        client.initiate_connection()
+        await protocol.initiate()
+        stream_id = 1
+    settings = send.call_args.args[0].data
+    headers = [(":method", "POST"), (":path", "/"), (":authority", "test"), (":scheme", "http")]
+    client.send_headers(stream_id, headers)
+    client.send_data(stream_id, b"a" * 16384)
+    client.send_data(stream_id, b"b")
+    connection = protocol.connection
+    events = connection.receive_data(client.data_to_send())
+    assert connection.streams[stream_id].inbound_flow_control_window == 65535 - 16385
+    for event in events:
+        if isinstance(event, DataReceived):
+            connection.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+
+    client.receive_data(settings)
+    assert client.remote_settings.initial_window_size == 16384
+    await protocol.handle(RawData(data=client.data_to_send()))
+    assert connection.local_settings.initial_window_size == 16384
+    if upgrade:
+        assert connection.streams[1].inbound_flow_control_window == 16384
+    # Processed bytes must be credited even if the old window's threshold wasn't reached.
+    client.receive_data(send.call_args.args[0].data)
+    assert client.local_flow_control_window(stream_id) == 16384
+    client.send_data(stream_id, b"c", end_stream=True)
+    client.send_headers(stream_id + 2, headers)
+    connection.receive_data(client.data_to_send())
+    assert connection.streams[stream_id + 2].inbound_flow_control_window == 16384
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_ack", [False, True])
+async def test_zero_initial_window(before_ack: bool) -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    headers = [(":method", "POST"), (":path", "/"), (":authority", "test"), (":scheme", "http")]
+    if before_ack:
+        client.send_headers(1, headers)
+        client.send_data(1, b"early")
+    initial = client.data_to_send()
+
+    async def send(event: Event) -> None:
+        assert not isinstance(event, Closed)
+        if isinstance(event, RawData):
+            client.receive_data(event.data)
+
+    tasks = Mock()
+    tasks.spawn_app = AsyncMock(return_value=AsyncMock())
+    protocol = H2Protocol(
+        Mock(),
+        Config.from_mapping(h2_initial_window_size=0),
+        WorkerContext(None),
+        tasks,
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        send,
+    )
+    await protocol.initiate()
+    assert client.remote_settings.initial_window_size == 0
+    await protocol.handle(RawData(data=initial))
+    if not before_ack:
+        client.send_headers(1, headers)
+        assert client.local_flow_control_window(1) == 0
+    await protocol.handle(RawData(data=client.data_to_send()))
+    # Send more than one window so both the initial grant and replenishment matter.
+    remaining = 150000
+    while remaining:
+        size = min(remaining, client.local_flow_control_window(1), client.max_outbound_frame_size)
+        assert size > 0
+        remaining -= size
+        client.send_data(1, b"x" * size, end_stream=remaining == 0)
+        await protocol.handle(RawData(data=client.data_to_send()))
+    messages = [c.args[0] for c in tasks.spawn_app.return_value.await_args_list]
+    assert sum(len(m["body"]) for m in messages) == 150000 + (5 if before_ack else 0)
+    assert messages[-1]["more_body"] is False
+
+
+@pytest.mark.asyncio
 async def test_protocol_handle_protocol_error() -> None:
     protocol = H2Protocol(
         Mock(),

@@ -139,6 +139,23 @@ async def test_protocol_send_stream_closed(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_during_upload_waits_for_response(protocol: H11Protocol) -> None:
+    send = AsyncMock()
+    protocol.send = send
+    await protocol.handle(
+        RawData(data=b"POST / HTTP/1.1\r\nHost: hypercorn\r\nContent-Length: 5\r\n\r\n")
+    )
+    protocol.context.terminated = EventWrapper()
+    await protocol.context.terminated.set()
+    await protocol.handle(RawData(data=b"hello"))
+    send.assert_awaited_once_with(Updated(idle=False))
+    await protocol.stream_send(Response(stream_id=1, status_code=200, headers=[]))
+    await protocol.stream_send(EndBody(stream_id=1))
+    await protocol.stream_send(StreamClosed(stream_id=1))
+    assert send.await_args_list[-1] == call(Closed())
+
+
+@pytest.mark.asyncio
 async def test_protocol_instant_recycle(protocol: H11Protocol) -> None:
     event_loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
 
@@ -378,6 +395,23 @@ async def test_protocol_handle_h2c_upgrade(protocol: H11Protocol) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("length", [b"0", b"00", b"1", b"01"])
+async def test_h2c_upgrade_content_length(protocol: H11Protocol, length: bytes) -> None:
+    protocol.connection.receive_data(
+        b"GET / HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nConnection: HTTP2-Settings\r\n"
+        b"Upgrade: h2c\r\nHTTP2-Settings: abcd\r\nContent-Length: " + length + b"\r\n\r\n"
+    )
+    request = protocol.connection.next_event()
+    assert isinstance(request, h11.Request)
+    if int(length) == 0:
+        with pytest.raises(H2CProtocolRequiredError):
+            await protocol._check_protocol(request)
+    else:
+        assert await protocol._check_protocol(request)
+        protocol.send.assert_not_called()  # type: ignore
+
+
+@pytest.mark.asyncio
 async def test_protocol_does_not_upgrade_without_h2c_settings(protocol: H11Protocol) -> None:
     await protocol._check_protocol(
         h11.Request(
@@ -390,6 +424,41 @@ async def test_protocol_does_not_upgrade_without_h2c_settings(protocol: H11Proto
             ],
         )
     )
+    protocol.send.assert_not_called()  # type: ignore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "upgrade"])
+async def test_h2_prior_disabled(protocol: H11Protocol, mode: str) -> None:
+    protocol.config.http2_cleartext = mode
+    await protocol.handle(RawData(data=b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+    assert protocol.stream is None
+    assert protocol.send.call_args == call(Closed())  # type: ignore
+
+
+@pytest.mark.asyncio
+async def test_h2_prior_required(protocol: H11Protocol) -> None:
+    protocol.config.http2_cleartext = "prior-knowledge"
+    await protocol.handle(RawData(data=b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"))
+    assert protocol.stream is None
+    assert protocol.send.call_args_list[1].args[0].data.startswith(b"HTTP/1.1 400")  # type: ignore
+    assert protocol.send.call_args == call(Closed())  # type: ignore
+
+
+@pytest.mark.asyncio
+async def test_h2_upgrade_disabled(protocol: H11Protocol) -> None:
+    protocol.config.http2_cleartext = "off"
+    request = h11.Request(
+        method=b"GET",
+        target=b"/",
+        headers=[
+            (b"host", b"test"),
+            (b"connection", b"Upgrade, HTTP2-Settings"),
+            (b"upgrade", b"h2c"),
+            (b"http2-settings", b"abcd"),
+        ],
+    )
+    assert await protocol._check_protocol(request)
     protocol.send.assert_not_called()  # type: ignore
 
 

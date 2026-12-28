@@ -56,6 +56,7 @@ def run(config: Config) -> int:
                 config.application_path,
                 config.wsgi_drop_underscore_headers,
                 config.wsgi_max_body_size,
+                config.wsgi_refuse_underscore_headers,
             )
 
         ctx = get_context("spawn")

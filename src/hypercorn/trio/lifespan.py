@@ -16,6 +16,7 @@ class Lifespan:
         self.app = app
         self.config = config
         self.startup = trio.Event()
+        self.startup_failed = False
         self.shutdown = trio.Event()
         self.app_send_channel, self.app_receive_channel = trio.open_memory_channel[
             ASGIReceiveEvent
@@ -96,6 +97,7 @@ class Lifespan:
         elif message["type"] == "lifespan.shutdown.complete":
             self.shutdown.set()
         elif message["type"] == "lifespan.startup.failed":
+            self.startup_failed = True
             raise LifespanFailureError("startup", message.get("message", ""))
         elif message["type"] == "lifespan.shutdown.failed":
             raise LifespanFailureError("shutdown", message.get("message", ""))

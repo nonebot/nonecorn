@@ -74,6 +74,9 @@ async def worker_serve(
     async with asyncio.TaskGroup() as lifespan_task_group:
         lifespan_task = lifespan_task_group.create_task(lifespan.handle_lifespan())
         await lifespan.wait_for_startup()
+        if lifespan.startup_failed:
+            # Let the task group propagate the failure before opening listeners.
+            return
 
         try:
             async with asyncio.timeout(None) as server_timeout:
@@ -101,9 +104,10 @@ async def worker_serve(
                     finally:
                         await context.terminated.set()
 
+                        # Stop accepting connections. Idle clients observe terminated
+                        # and active responses can finish within the graceful timeout.
                         for server in servers:
                             server.close()
-                            server.close_clients()
 
                         server_timeout.reschedule(loop.time() + config.graceful_timeout)
 
@@ -183,7 +187,10 @@ def asyncio_worker(
     config: Config, sockets: Sockets | None = None, shutdown_event: EventType | None = None
 ) -> None:
     app = load_application(
-        config.application_path, config.wsgi_drop_underscore_headers, config.wsgi_max_body_size
+        config.application_path,
+        config.wsgi_drop_underscore_headers,
+        config.wsgi_max_body_size,
+        config.wsgi_refuse_underscore_headers,
     )
 
     shutdown_trigger = None
@@ -209,7 +216,10 @@ def uvloop_worker(
         raise Exception("uvloop is not installed") from error
 
     app = load_application(
-        config.application_path, config.wsgi_drop_underscore_headers, config.wsgi_max_body_size
+        config.application_path,
+        config.wsgi_drop_underscore_headers,
+        config.wsgi_max_body_size,
+        config.wsgi_refuse_underscore_headers,
     )
 
     shutdown_trigger = None

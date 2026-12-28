@@ -43,6 +43,9 @@ async def worker_serve(
     async with trio.open_nursery() as lifespan_nursery:
         await lifespan_nursery.start(lifespan.handle_lifespan)
         await lifespan.wait_for_startup()
+        if lifespan.startup_failed:
+            # Let the nursery propagate the failure before opening listeners.
+            return
 
         async with trio.open_nursery() as server_nursery:
             listeners = await _create_listeners(
@@ -84,8 +87,9 @@ async def worker_serve(
                 await context.terminated.set()
                 server_nursery.cancel_scope.deadline = trio.current_time() + config.graceful_timeout
 
-                await lifespan.wait_for_shutdown()
-                lifespan_nursery.cancel_scope.cancel()
+        # Keep the application alive until existing connections have drained.
+        await lifespan.wait_for_shutdown()
+        lifespan_nursery.cancel_scope.cancel()
 
 
 async def _create_listeners(
@@ -145,7 +149,10 @@ def trio_worker(
         for sock in sockets.insecure_sockets:
             sock.listen(config.backlog)
     app = load_application(
-        config.application_path, config.wsgi_drop_underscore_headers, config.wsgi_max_body_size
+        config.application_path,
+        config.wsgi_drop_underscore_headers,
+        config.wsgi_max_body_size,
+        config.wsgi_refuse_underscore_headers,
     )
 
     shutdown_trigger = None

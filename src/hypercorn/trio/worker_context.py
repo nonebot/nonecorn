@@ -75,7 +75,7 @@ class WorkerContext:
             return
 
         self.requests += 1
-        if self.requests > self.max_requests:
+        if self.requests >= self.max_requests:
             await self.terminate.set()
 
     @staticmethod

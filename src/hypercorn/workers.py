@@ -1,12 +1,15 @@
 import asyncio
 import signal
+import sys
+from argparse import BooleanOptionalAction
 from functools import partial
-from ssl import VerifyFlags, VerifyMode
-from collections.abc import Awaitable, Callable
-from typing import Any
+from pathlib import Path
+from ssl import SSLContext, VerifyFlags, VerifyMode
+from typing import Any, ClassVar
 
 from gunicorn.config import (
-    make_settings,
+    Config as GunicornConfig,
+    KNOWN_SETTINGS,
     Setting as GunicornSetting,
     validate_bool,
     validate_list_string,
@@ -17,11 +20,30 @@ from gunicorn.sock import TCPSocket
 from gunicorn.workers.base import Worker
 
 from hypercorn.asyncio import serve as asyncio_serve
-from hypercorn.config import Config as _Config, Sockets
+from hypercorn.config import Config as _Config, H2_SETTING_LIMITS, Sockets, validate_h2_setting
 
 
 class Config(_Config):
-    sockets: Sockets = None
+    sockets: Sockets
+    gunicorn_config: GunicornConfig | None = None
+
+    def http2_cleartext_mode(self, client: tuple[str, int] | None) -> str:
+        if getattr(self.gunicorn_config, "http2_cleartext", "off") != "off":
+            # Gunicorn 27 restricts explicit h2c negotiation to trusted peers.
+            from gunicorn.http2.negotiation import peer_trusted_for_h2c
+
+            if not peer_trusted_for_h2c(self.gunicorn_config, client):
+                return "off"
+        return self.http2_cleartext
+
+    def create_ssl_context(self) -> SSLContext | None:
+        hook = getattr(self.gunicorn_config, "ssl_context", None)
+        if hook is None or not self.ssl_enabled:
+            return super().create_ssl_context()
+        context = hook(self.gunicorn_config, super().create_ssl_context)
+        if not isinstance(context, SSLContext):
+            raise TypeError("Gunicorn ssl_context must return an SSLContext")
+        return context
 
     def create_sockets(self) -> Sockets:
         return self.sockets
@@ -40,403 +62,306 @@ def transfer_sock(gunicorn_sock: list[TCPSocket]) -> Sockets:
     )
 
 
-def validate_pos_int_op(val):
-    if val is None:
-        return
-    return validate_pos_int(val)
+def _positive_float(value: Any) -> float:
+    value = float(value)
+    if value < 0:
+        raise ValueError(f"Value must be positive: {value}")
+    return value
 
 
-def validate_pos_float_op(val):
-    if val is None:
-        return
-    val = float(val)
-    if val < 0:
-        raise ValueError("Value must be positive: %s" % val)
-    return val
+def _h2_option(name: str, value: Any) -> int:
+    if isinstance(value, str):
+        value = int(value, 0)
+    return validate_h2_setting(name, value)
 
 
-class alpn_protocols(GunicornSetting):
-    name = "alpn_protocols"
-    action = "append"
-    section = "Server Mechanics"
-    cli = ["--alpn_protocols"]
-    meta = "CONFIG"
-    validator = validate_list_string
-    default = ["h2", "http/1.1"]
-    desc = "alpn_protocols"
+# Gunicorn takes a snapshot of its settings before importing a -k worker.
+# Use the same validators for pre-registered options and late-loaded Python files.
+_EXTRA_SETTINGS = {
+    "alpn_protocols": validate_list_string,
+    "alt_svc_headers": validate_list_string,
+    "debug": validate_bool,
+    "keep_alive_max_requests": validate_pos_int,
+    "read_timeout": validate_pos_int,
+    "h11_max_incomplete_size": validate_pos_int,
+    "h11_pass_raw_headers": validate_bool,
+    **{name: partial(_h2_option, name) for name in H2_SETTING_LIMITS},
+    "handle_ws_ping": validate_bool,
+    "include_date_header": validate_bool,
+    "include_server_header": validate_bool,
+    "max_app_queue_size": validate_pos_int,
+    "root_path": validate_string,
+    "server_names": validate_list_string,
+    "shutdown_timeout": _positive_float,
+    "ssl_handshake_timeout": _positive_float,
+    "startup_timeout": _positive_float,
+    "verify_flags": validate_pos_int,
+    "verify_mode": validate_pos_int,
+    "websocket_enable_per_message_deflate": validate_bool,
+    "websocket_max_message_size": validate_pos_int,
+    "websocket_ping_interval": _positive_float,
+    "wsgi_drop_underscore_headers": validate_bool,
+    "wsgi_max_body_size": validate_pos_int,
+}
 
 
-class alt_svc_headers(GunicornSetting):
-    name = "alt_svc_headers"
-    action = "append"
-    section = "Server Mechanics"
-    cli = ["--alt_svc_headers"]
-    meta = "CONFIG"
-    validator = validate_list_string
-    default = []
-    desc = "alt_svc_headers"
+def _register_settings() -> None:
+    known = {setting.name: setting for setting in KNOWN_SETTINGS}
+    options = {flag for setting in KNOWN_SETTINGS for flag in setting.cli or ()}
+    for name, validator in _EXTRA_SETTINGS.items():
+        flags = [f"--{name.replace('_', '-')}", f"--{name}"]
+        cli = [flag for flag in dict.fromkeys(flags) if flag not in options]
+        if name in known:
+            # Only extend the native CLI in our own command-line entry point.
+            if __name__ == "__main__" and cli:
+                known[name].cli = [*(known[name].cli or ()), *cli]
+            continue
+        action = None
+        if validator is validate_bool:
+            action = BooleanOptionalAction
+        elif validator is validate_list_string:
+            action = "append"
+        # SettingMeta registers subclasses in KNOWN_SETTINGS.
+        type(
+            name,
+            (GunicornSetting,),
+            {
+                "name": name,
+                "section": "Nonecorn",
+                "cli": cli,
+                "validator": lambda value, check=validator: None if value is None else check(value),
+                "action": action,
+                "desc": f"Nonecorn {name}",
+            },
+        )
 
 
-class debug(GunicornSetting):
-    name = "debug"
-    action = "store_true"
-    section = "Server Mechanics"
-    cli = ["--debug"]
-    validator = validate_bool
-    default = False
-    desc = "debug"
+_register_settings()
 
 
-class keep_alive_max_requests(GunicornSetting):
-    name = "keep_alive_max_requests"
-    section = "Worker Processes"
-    cli = ["--keep_alive_max_requests"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "keep_alive_max_requests"
+def _config_file(cfg: GunicornConfig) -> dict[str, Any]:
+    # Reuse the module loaded by Gunicorn. Executing it again per worker can
+    # overwrite CLI values and repeat arbitrary startup side effects.
+    location = cfg.config
+    if not location:
+        return {}
+    if location.startswith("python:"):
+        module = sys.modules.get(location.removeprefix("python:"))
+    else:
+        module = sys.modules.get("__config__")
+        path = Path(location.removeprefix("file:"))
+        if module is None or not getattr(module, "__file__", None):
+            return {}
+        # Gunicorn resolves -c before applying the configured chdir. A file
+        # with the same name in the application directory is unrelated.
+        origin = Path(cfg.settings["chdir"].default)
+        if Path(module.__file__).resolve() != (origin / path).resolve():
+            return {}
+    return vars(module) if module is not None else {}
 
 
-class read_timeout(GunicornSetting):
-    name = "read_timeout"
-    section = "Worker Processes"
-    cli = ["--read_timeout"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "read_timeout"
+_DIRECT_SETTINGS = (
+    "access_log_format",
+    "accesslog",
+    "backlog",
+    "errorlog",
+    "graceful_timeout",
+    "group",
+    "dogstatsd_tags",
+    "statsd_host",
+    "statsd_prefix",
+    "umask",
+    "user",
+    "max_requests_jitter",
+)
+_ALIASES = {
+    "keepalive": "keep_alive_timeout",
+    "pidfile": "pid_path",
+    "http2_max_concurrent_streams": "h2_max_concurrent_streams",
+    "http2_max_header_list_size": "h2_max_header_list_size",
+    "http2_max_frame_size": "h2_max_inbound_frame_size",
+    "http2_initial_window_size": "h2_initial_window_size",
+    "cert_reqs": "verify_mode",
+}
 
 
-class h11_max_incomplete_size(GunicornSetting):
-    name = "h11_max_incomplete_size"
-    section = "Server Mechanics"
-    cli = ["--h11_max_incomplete_size"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "h11_max_incomplete_size"
+def _explicit_options(cfg: GunicornConfig) -> set[str]:
+    # Gunicorn's argparse accepts unambiguous long option prefixes. Resolve
+    # them against the options in the original parser, without running it again.
+    options = {
+        flag: name
+        for name, setting in cfg.settings.items()
+        for flag in setting.cli or ()
+        if flag.startswith("--")
+    }
+    explicit = set()
+    for args in (sys.argv[1:], cfg.get_cmd_args_from_env()):
+        for arg in args:
+            if arg == "--":
+                break
+            if not arg.startswith("--"):
+                continue
+            flag = arg.partition("=")[0]
+            if flag in options:
+                explicit.add(options[flag])
+            else:
+                matches = [name for key, name in options.items() if key.startswith(flag)]
+                if len(matches) == 1:
+                    explicit.add(matches[0])
+    return explicit
 
 
-class h11_pass_raw_headers(GunicornSetting):
-    name = "h11_pass_raw_headers"
-    section = "Server Mechanics"
-    cli = ["--h11_pass_raw_headers"]
-    action = "store_true"
-    validator = validate_bool
-    default = False
-    desc = "debug"
+def _protocol_settings(cfg: GunicornConfig, file_config: dict[str, Any]) -> dict[str, Any]:
+    # Gunicorn does not distinguish its implicit h1/off defaults from an
+    # explicit selection. Preserve Nonecorn's h2 and h2c defaults when omitted.
+    explicit = _explicit_options(cfg) | file_config.keys()
+    protocols = getattr(cfg, "http_protocols", ["h1"])
+    values: dict[str, Any] = {}
+    if protocols != ["h1"] or "http_protocols" in explicit:
+        values["alpn_protocols"] = ["http/1.1" if p == "h1" else p for p in protocols]
+        if "h2" not in protocols:
+            values["http2_cleartext"] = "off"
+    cleartext = getattr(cfg, "http2_cleartext", "off")
+    if cleartext != "off" or "http2_cleartext" in explicit:
+        values.setdefault("http2_cleartext", cleartext)
+    return values
 
 
-class h2_max_concurrent_streams(GunicornSetting):
-    name = "h2_max_concurrent_streams"
-    section = "Server Mechanics"
-    cli = ["--h2_max_concurrent_streams"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "h2_max_concurrent_streams"
+def _worker_config(cfg: GunicornConfig, overrides: dict[str, Any]) -> Config:
+    file_config = _config_file(cfg)
+    values = {name: getattr(cfg, name, None) for name in _DIRECT_SETTINGS}
+    values.update({target: getattr(cfg, name, None) for name, target in _ALIASES.items()})
+    if values["h2_max_header_list_size"] == 0:
+        # Gunicorn uses 0 for unlimited. HTTP/2 encodes the limit as a uint32.
+        values["h2_max_header_list_size"] = 2**32 - 1
+    values["loglevel"] = cfg.loglevel.upper()
+    values["max_requests"] = cfg.max_requests or None
+    if cfg.logconfig_dict:
+        values["logconfig_dict"] = cfg.logconfig_dict
+    elif getattr(cfg, "logconfig_json", None):
+        values["logconfig"] = f"json:{cfg.logconfig_json}"
+    else:
+        values["logconfig"] = cfg.logconfig
 
+    if cfg.is_ssl:
+        if not cfg.certfile:
+            raise ValueError("A Gunicorn keyfile requires a certfile")
+        values.update(
+            certfile=cfg.certfile,
+            keyfile=cfg.keyfile or cfg.certfile,
+            # Keep the password out of Gunicorn's --print-config and debug log.
+            keyfile_password=file_config.get("keyfile_password", cfg.ssl_options.get("password")),
+            ca_certs=cfg.ca_certs,
+            ciphers=cfg.ciphers,
+        )
 
-class h2_max_header_list_size(GunicornSetting):
-    name = "h2_max_header_list_size"
-    section = "Server Mechanics"
-    cli = ["--h2_max_header_list_size"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "h2_max_header_list_size"
+    values.update(_protocol_settings(cfg, file_config))
+    for name, validator in _EXTRA_SETTINGS.items():
+        if name in cfg.settings:
+            value = getattr(cfg, name)
+        elif file_config.get(name) is not None:
+            value = validator(file_config[name])
+        else:
+            continue
+        if value is not None:
+            values[name] = value
 
+    if values.get("websocket_max_message_size") == 0:
+        # Gunicorn defines zero as unlimited, while WebsocketBuffer counts bytes.
+        values["websocket_max_message_size"] = sys.maxsize
 
-class h2_max_inbound_frame_size(GunicornSetting):
-    name = "h2_max_inbound_frame_size"
-    section = "Server Mechanics"
-    cli = ["--h2_max_inbound_frame_size"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "h2_max_inbound_frame_size"
-
-
-class handle_ws_ping(GunicornSetting):
-    name = "handle_ws_ping"
-    section = "Server Mechanics"
-    cli = ["--handle_ws_ping"]
-    action = "store_true"
-    validator = validate_bool
-    default = True
-    desc = "handle_ws_ping"
-
-
-class include_date_header(GunicornSetting):
-    name = "include_date_header"
-    section = "Server Mechanics"
-    cli = ["--include_date_header"]
-    action = "store_true"
-    validator = validate_bool
-    default = True
-    desc = "include_date_header"
-
-
-class include_server_header(GunicornSetting):
-    name = "include_server_header"
-    section = "Server Mechanics"
-    cli = ["--include_server_header"]
-    action = "store_true"
-    validator = validate_bool
-    default = True
-    desc = "include_server_header"
-
-
-class max_app_queue_size(GunicornSetting):
-    name = "max_app_queue_size"
-    section = "Server Mechanics"
-    cli = ["--max_app_queue_size"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "max_app_queue_size"
-
-
-class root_path(GunicornSetting):
-    name = "root_path"
-    section = "Server Mechanics"
-    cli = ["--root_path"]
-    meta = "STRING"
-    validator = validate_string
-    default = None
-    desc = "root_path"
-
-
-class server_names(GunicornSetting):
-    name = "server_names"
-    action = "append"
-    section = "Server Mechanics"
-    cli = ["--server_names"]
-    meta = "CONFIG"
-    validator = validate_list_string
-    default = []
-    desc = "server_names"
-
-
-class shutdown_timeout(GunicornSetting):
-    name = "shutdown_timeout"
-    section = "Server Mechanics"
-    cli = ["--shutdown_timeout"]
-    validator = validate_pos_float_op
-    default = None
-    desc = "shutdown_timeout"
-
-
-class ssl_handshake_timeout(GunicornSetting):
-    name = "ssl_handshake_timeout"
-    section = "Server Mechanics"
-    cli = ["--ssl_handshake_timeout"]
-    validator = validate_pos_float_op
-    default = None
-    desc = "ssl_handshake_timeout"
-
-
-class startup_timeout(GunicornSetting):
-    name = "startup_timeout"
-    section = "Server Mechanics"
-    cli = ["--startup_timeout"]
-    validator = validate_pos_float_op
-    default = None
-    desc = "startup_timeout"
-
-
-class verify_flags(GunicornSetting):
-    name = "verify_flags"
-    section = "Server Mechanics"
-    cli = ["--verify_flags"]
-    meta = "INT"
-    validator = lambda v: VerifyFlags(validate_pos_int_op(v))
-    default = None
-    desc = "verify_flags"
-
-
-class verify_mode(GunicornSetting):
-    name = "verify_mode"
-    section = "Server Mechanics"
-    cli = ["--verify_mode"]
-    meta = "INT"
-    validator = lambda v: VerifyMode(validate_pos_int_op(v))
-    default = None
-    desc = "verify_mode"
-
-
-class websocket_max_message_size(GunicornSetting):
-    name = "websocket_max_message_size"
-    section = "Server Mechanics"
-    cli = ["--websocket_max_message_size"]
-    meta = "INT"
-    validator = validate_pos_int_op
-    default = None
-    desc = "websocket_max_message_size"
-
-
-class websocket_ping_interval(GunicornSetting):
-    name = "websocket_ping_interval"
-    section = "Server Mechanics"
-    cli = ["--websocket_ping_interval"]
-    validator = validate_pos_float_op
-    default = None
-    desc = "websocket_ping_interval"
-
-
-class wsgi_max_body_size(GunicornSetting):
-    name = "wsgi_max_body_size"
-    section = "Server Mechanics"
-    cli = ["--wsgi_max_body_size"]
-    validator = validate_pos_int_op
-    default = None
-    desc = "wsgi_max_body_size"
+    values.update(overrides)
+    if "wsgi_drop_underscore_headers" not in values:
+        header_map = getattr(cfg, "header_map", "drop")
+        values["wsgi_drop_underscore_headers"] = header_map != "dangerous"
+        values.setdefault("wsgi_refuse_underscore_headers", header_map == "refuse")
+    if values.get("verify_mode") is not None:
+        values["verify_mode"] = VerifyMode(values["verify_mode"])
+    if values.get("verify_flags") is not None:
+        values["verify_flags"] = VerifyFlags(values["verify_flags"])
+    config = Config()
+    for name, value in values.items():
+        if value is not None:
+            setattr(config, name, value)
+    config.gunicorn_config = cfg
+    return config
 
 
 class HypercornAsyncioWorker(Worker):
-    """
-    Borrowed from uvicorn
-    """
+    CONFIG_KWARGS: ClassVar[dict[str, Any]] = {"worker_class": "asyncio"}
 
-    CONFIG_KWARGS = {"worker_class": "asyncio"}
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.config = _worker_config(self.cfg, self.CONFIG_KWARGS)
 
-    def __init__(self, *args: Any, **kwargs: Any):
-        super(HypercornAsyncioWorker, self).__init__(*args, **kwargs)
-        self.app.do_load_config()  # 重新解析配置文件
-        self.cfg = self.app.cfg
-        config_kwargs = {
-            "access_log_format": self.cfg.access_log_format,
-            "accesslog": self.cfg.accesslog,
-            "alpn_protocols": self.cfg.alpn_protocols,
-            "alt_svc_headers": self.cfg.alt_svc_headers,
-            # "application_path": getattr(self.cfg, "application_path", None), suppressed by wsgi app
-            "debug": getattr(self.cfg, "debug", None),
-            "loglevel": self.cfg.loglevel.upper(),
-            "errorlog": self.cfg.errorlog,
-            "logconfig": self.cfg.logconfig,
-            "keep_alive_timeout": self.cfg.keepalive,
-            "keep_alive_max_requests": self.cfg.keep_alive_max_requests,
-            "graceful_timeout": self.cfg.graceful_timeout,
-            "read_timeout": self.cfg.read_timeout,
-            "group": self.cfg.group,
-            "dogstatsd_tags": self.cfg.dogstatsd_tags,
-            "statsd_host": self.cfg.statsd_host,
-            "statsd_prefix": self.cfg.statsd_prefix,
-            "umask": self.cfg.umask,
-            "user": self.cfg.user,
-            "h11_max_incomplete_size": getattr(self.cfg, "h11_max_incomplete_size", None),
-            "h11_pass_raw_headers": getattr(self.cfg, "h11_pass_raw_headers", None),
-            "h2_max_concurrent_streams": getattr(self.cfg, "h2_max_concurrent_streams", None),
-            "h2_max_header_list_size": getattr(self.cfg, "h2_max_header_list_size", None),
-            "h2_max_inbound_frame_size": getattr(self.cfg, "h2_max_inbound_frame_size", None),
-            "handle_ws_ping": getattr(self.cfg, "handle_ws_ping", None),
-            "include_date_header": getattr(self.cfg, "include_date_header", None),
-            "include_server_header": getattr(self.cfg, "include_server_header", None),
-            "max_app_queue_size": getattr(self.cfg, "max_app_queue_size", None),
-            "max_requests": self.cfg.max_requests or None,
-            "max_requests_jitter": getattr(self.cfg, "max_requests_jitter", None),
-            "pid_path": getattr(self.cfg, "pidfile", None),
-            "root_path": getattr(self.cfg, "root_path", None),
-            "server_names": getattr(self.cfg, "server_names", None),
-            "shutdown_timeout": getattr(self.cfg, "shutdown_timeout", None),
-            "ssl_handshake_timeout": getattr(self.cfg, "ssl_handshake_timeout", None),
-            "startup_timeout": getattr(self.cfg, "startup_timeout", None),
-            "verify_flags": getattr(self.cfg, "verify_flags", None),
-            "verify_mode": getattr(self.cfg, "verify_mode", None),
-            "websocket_max_message_size": getattr(self.cfg, "websocket_max_message_size", None),
-            "websocket_ping_interval": getattr(self.cfg, "websocket_ping_interval", None),
-            "wsgi_max_body_size": getattr(self.cfg, "wsgi_max_body_size", None),
-        }
-        config_kwargs.update(
-            logconfig_dict=self.cfg.logconfig_dict if self.cfg.logconfig_dict else None
-        )
-
-        if self.cfg.is_ssl:
-            ssl_kwargs = {
-                "keyfile": self.cfg.ssl_options.get("keyfile"),
-                "keyfile_password": self.cfg.ssl_options.get("password"),
-                "certfile": self.cfg.ssl_options.get("certfile"),
-                "ca_certs": self.cfg.ssl_options.get("ca_certs"),
-                "cert_pem": getattr(self.cfg, "cert_pem", None),
-            }
-            if self.cfg.ssl_options.get("ciphers") is not None:
-                ssl_kwargs.update(ciphers=self.cfg.ssl_options.get("ciphers"))
-            config_kwargs.update(ssl_kwargs)
-
-        if self.cfg.settings["backlog"].value:
-            config_kwargs["backlog"] = self.cfg.settings["backlog"].value
-
-        config_kwargs.update(self.CONFIG_KWARGS)
-        self.config = Config()  # todo
-        for k, v in config_kwargs.items():
-            if v is not None:
-                setattr(self.config, k, v)
-
-    def init_signals(self):
-        # Copy from uvicorn
-        # Reset signals so Gunicorn doesn't swallow subprocess return codes
-        # other signals are set up by Server.install_signal_handlers()
-        # See: https://github.com/encode/uvicorn/issues/894
-        for s in self.SIGNALS:
-            signal.signal(s, signal.SIG_DFL)
+    def init_signals(self) -> None:
+        for sig in self.SIGNALS:
+            signal.signal(sig, signal.SIG_DFL)
         signal.signal(signal.SIGUSR1, self.handle_usr1)
         signal.siginterrupt(signal.SIGUSR1, False)
 
-    def _install_sigquit_handler(self) -> None:
-        """Install a SIGQUIT handler on workers.
-
-        - https://github.com/encode/uvicorn/issues/1116
-        - https://github.com/benoitc/gunicorn/issues/2604
-        """
-        # Copy from uvicorn
+    async def _asyncio_serve(self) -> None:
         loop = asyncio.get_running_loop()
-        loop.add_signal_handler(signal.SIGQUIT, self.handle_exit, signal.SIGQUIT, None)
+        shutdown = asyncio.Event()
 
-    async def _asyncio_serve(self):
-        self._install_sigquit_handler()
-        await asyncio.wait(
-            [
-                asyncio.create_task(asyncio_serve(self.wsgi, self.config)),
-                asyncio.create_task(self.asyncio_callback_notify()),
-            ],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        def handle_signal(sig: signal.Signals) -> None:
+            if sig != signal.SIGTERM:
+                self.config.graceful_timeout = 0
+            shutdown.set()
 
-    async def _trio_serve(self):
+        async def shutdown_trigger() -> None:
+            self.booted = True
+            await shutdown.wait()
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
+            loop.add_signal_handler(sig, handle_signal, sig)
+        async with asyncio.TaskGroup() as tasks:
+            heartbeat = tasks.create_task(self.asyncio_callback_notify())
+            try:
+                await asyncio_serve(self.wsgi, self.config, shutdown_trigger=shutdown_trigger)
+            finally:
+                heartbeat.cancel()
+
+    async def _trio_serve(self) -> None:
         import trio
 
         from hypercorn.trio import serve as trio_serve
 
-        async with trio.open_nursery() as nursery:
+        async def shutdown_trigger() -> None:
+            self.booted = True
+            if await anext(signals) != signal.SIGTERM:
+                self.config.graceful_timeout = 0
 
-            async def wrap(func: Callable[[], Awaitable[Any]]) -> None:
-                await func()
-                nursery.cancel_scope.cancel()
+        with trio.open_signal_receiver(signal.SIGTERM, signal.SIGINT, signal.SIGQUIT) as signals:
+            async with trio.open_nursery() as nursery:
+                nursery.start_soon(self.trio_callback_notify)
+                try:
+                    await trio_serve(self.wsgi, self.config, shutdown_trigger=shutdown_trigger)
+                finally:
+                    nursery.cancel_scope.cancel()
 
-            nursery.start_soon(wrap, partial(trio_serve, self.wsgi, self.config))
-            await wrap(self.trio_callback_notify)
-
-    def run(self):
-        self.config.sockets = transfer_sock(
-            self.sockets
-        )  # patch hypercorn's socket, do not create, use gunicorn's
+    def run(self) -> None:
+        # Gunicorn sets booted before run(). Hypercorn starts its shutdown trigger
+        # only after ASGI startup and listener creation have succeeded.
+        self.booted = False
+        self.config.sockets = transfer_sock(self.sockets)
         if self.config.worker_class == "trio":
             import trio
 
-            trio.run(self._trio_serve())
-            return
-        if self.config.worker_class == "uvloop":
+            trio.run(self._trio_serve)
+        elif self.config.worker_class == "uvloop":
             import uvloop
 
-            uvloop.install()
-        asyncio.run(self._asyncio_serve())
+            asyncio.run(self._asyncio_serve(), loop_factory=uvloop.new_event_loop)
+        else:
+            asyncio.run(self._asyncio_serve())
 
-    async def asyncio_callback_notify(self):
+    async def asyncio_callback_notify(self) -> None:
         while True:
             self.notify()
             await asyncio.sleep(self.timeout)
 
-    async def trio_callback_notify(self):
+    async def trio_callback_notify(self) -> None:
         import trio
 
         while True:
@@ -445,8 +370,14 @@ class HypercornAsyncioWorker(Worker):
 
 
 class HypercornUvloopWorker(HypercornAsyncioWorker):
-    CONFIG_KWARGS = {"worker_class": "uvloop"}
+    CONFIG_KWARGS: ClassVar[dict[str, Any]] = {"worker_class": "uvloop"}
 
 
 class HypercornTrioWorker(HypercornAsyncioWorker):
-    CONFIG_KWARGS = {"worker_class": "trio"}
+    CONFIG_KWARGS: ClassVar[dict[str, Any]] = {"worker_class": "trio"}
+
+
+if __name__ == "__main__":
+    from gunicorn.app.wsgiapp import run
+
+    run()

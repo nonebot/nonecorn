@@ -13,13 +13,12 @@ class _DummyProto(asyncio.DatagramProtocol):
 class StatsdLogger(Base):
     def __init__(self, config: Config) -> None:
         super().__init__(config)
-        self.address = config.statsd_host.rsplit(":", 1)
-        self.transport: asyncio.BaseTransport | None = None
+        self.transport: asyncio.DatagramTransport | None = None
 
     async def _socket_send(self, message: bytes) -> None:
         if self.transport is None:
-            self.transport, _ = await asyncio.get_event_loop().create_datagram_endpoint(
-                _DummyProto, remote_addr=(self.address[0], int(self.address[1]))
+            self.transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                _DummyProto, remote_addr=self.address
             )
 
-        self.transport.sendto(message)  # type: ignore
+        self.transport.sendto(message)

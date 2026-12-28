@@ -91,7 +91,10 @@ def filter_pseudo_headers(headers: list[tuple[bytes, bytes]]) -> list[tuple[byte
 
 
 def load_application(
-    path: str, wsgi_drop_underscore_headers: bool, wsgi_max_body_size: int
+    path: str,
+    wsgi_drop_underscore_headers: bool,
+    wsgi_max_body_size: int,
+    wsgi_refuse_underscore_headers: bool = False,
 ) -> AppWrapper:
     mode: Literal["asgi", "wsgi"] | None = None
     if ":" not in path:
@@ -125,6 +128,7 @@ def load_application(
             app,
             mode=mode,
             wsgi_drop_underscore_headers=wsgi_drop_underscore_headers,
+            wsgi_refuse_underscore_headers=wsgi_refuse_underscore_headers,
             wsgi_max_body_size=wsgi_max_body_size,
         )
 
@@ -134,6 +138,7 @@ def wrap_app(
     *,
     mode: Literal["asgi", "wsgi"] | None,
     wsgi_drop_underscore_headers: bool,
+    wsgi_refuse_underscore_headers: bool = False,
     wsgi_max_body_size: int,
 ) -> AppWrapper:
     if mode is None:
@@ -144,6 +149,7 @@ def wrap_app(
         return WSGIWrapper(
             cast(WSGIFramework, app),
             drop_underscore_headers=wsgi_drop_underscore_headers,
+            refuse_underscore_headers=wsgi_refuse_underscore_headers,
             max_body_size=wsgi_max_body_size,
         )
 

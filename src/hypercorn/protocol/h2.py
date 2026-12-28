@@ -30,6 +30,7 @@ from ..utils import filter_pseudo_headers
 
 BUFFER_HIGH_WATER = 2 * 2**14  # Twice the default max frame size (two frames worth)
 BUFFER_LOW_WATER = BUFFER_HIGH_WATER / 2
+DEFAULT_STREAM_WINDOW = 65535
 
 
 class BufferCompleteError(Exception):
@@ -86,6 +87,21 @@ class StreamBuffer:
         return data
 
 
+class _ServerConnection(h2.connection.H2Connection):
+    def initiate_connection(self) -> None:
+        # Serialize the configured window in the first SETTINGS frame. Until
+        # its ACK, clients may still send up to the RFC 9113 default per stream.
+        super().initiate_connection()
+        window = self.local_settings.initial_window_size
+        if window < DEFAULT_STREAM_WINDOW:
+            # Queue the reduction for h2 to apply to existing and future streams
+            # on ACK. This must precede creation of stream 1 during h2c upgrade.
+            initial = dict(self.local_settings)
+            del initial[h2.settings.SettingCodes.INITIAL_WINDOW_SIZE]
+            self.local_settings = h2.settings.Settings(client=False, initial_values=initial)
+            self.local_settings.initial_window_size = window
+
+
 class H2Protocol:
     def __init__(
         self,
@@ -108,13 +124,18 @@ class H2Protocol:
         self.task_group = task_group
         self.connection_state = connection_state
 
-        self.connection = h2.connection.H2Connection(
+        self.connection = _ServerConnection(
             config=h2.config.H2Configuration(client_side=False, header_encoding=None)
         )
-        self.connection.DEFAULT_MAX_INBOUND_FRAME_SIZE = config.h2_max_inbound_frame_size
+        # h2 has already constructed the frame reader and HPACK decoder.
+        # Keep their limits in sync with the initial SETTINGS sent to the peer.
+        self.connection.max_inbound_frame_size = config.h2_max_inbound_frame_size
+        self.connection.decoder.max_header_list_size = config.h2_max_header_list_size
         self.connection.local_settings = h2.settings.Settings(
             client=False,
             initial_values={
+                h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: config.h2_initial_window_size,
+                h2.settings.SettingCodes.MAX_FRAME_SIZE: config.h2_max_inbound_frame_size,
                 h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: config.h2_max_concurrent_streams,
                 h2.settings.SettingCodes.MAX_HEADER_LIST_SIZE: config.h2_max_header_list_size,
                 h2.settings.SettingCodes.ENABLE_CONNECT_PROTOCOL: 1,
@@ -126,6 +147,7 @@ class H2Protocol:
         self.server = server
         self.ssl = ssl
         self.streams: dict[int, HTTPStream | WSStream] = {}
+        self._pending_windows: set[int] = set()
         # The below are used by the sending task
         self.has_data = self.context.event_class()
         self.priority = priority.PriorityTree()
@@ -285,10 +307,17 @@ class H2Protocol:
                     )
                 else:
                     await self._create_stream(event)
+                    if (
+                        self.config.h2_initial_window_size == 0
+                        and event.stream_ended is None
+                        and event.stream_id in self.streams
+                    ):
+                        self._pending_windows.add(event.stream_id)
                     await self.send(Updated(idle=False))
 
                 if self.keep_alive_requests >= self.config.keep_alive_max_requests:
                     self.connection.close_connection()
+                    self._pending_windows.clear()
             elif isinstance(event, h2.events.DataReceived):
                 if event.stream_id in self.streams:  # Not present if response already sent
                     await self.streams[event.stream_id].handle(
@@ -298,6 +327,7 @@ class H2Protocol:
                     event.flow_controlled_length, event.stream_id
                 )
             elif isinstance(event, h2.events.StreamEnded):
+                self._pending_windows.discard(event.stream_id)
                 if event.stream_id in self.streams:  # Not present if response already sent
                     await self.streams[event.stream_id].handle(EndBody(stream_id=event.stream_id))
             elif isinstance(event, h2.events.StreamReset):
@@ -310,12 +340,26 @@ class H2Protocol:
             elif isinstance(event, h2.events.RemoteSettingsChanged):
                 if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
                     await self._window_updated(None)
+            elif isinstance(event, h2.events.SettingsAcknowledged):
+                if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
+                    # Recheck bytes processed below the old WINDOW_UPDATE threshold.
+                    # A reduced window can leave the sender with no credit to resume.
+                    for stream_id in self.connection.streams:
+                        self.connection.acknowledge_received_data(0, stream_id)
             elif isinstance(event, h2.events.ConnectionTerminated):
+                self._pending_windows.clear()
                 await self.send(Closed())
             elif isinstance(event, h2.events.TrailersReceived):
                 await self.streams[event.stream_id].handle(
                     TrailerHeadersSend(stream_id=event.stream_id, headers=event.headers)
                 )
+        # Zero advertises that clients must wait for per-stream credit. Grant
+        # it once headers are accepted and the initial SETTINGS is acknowledged.
+        # Process the whole batch first to exclude ended or reset streams.
+        if self._pending_windows and self.connection.local_settings.initial_window_size == 0:
+            for stream_id in self._pending_windows:
+                self.connection.increment_flow_control_window(DEFAULT_STREAM_WINDOW, stream_id)
+            self._pending_windows.clear()
         await self._flush()
 
     async def _flush(self) -> None:
@@ -439,6 +483,7 @@ class H2Protocol:
             self.keep_alive_requests += 1
 
     async def _close_stream(self, stream_id: int) -> None:
+        self._pending_windows.discard(stream_id)
         if stream_id in self.streams:
             stream = self.streams.pop(stream_id)
             await stream.handle(StreamClosed(stream_id=stream_id))

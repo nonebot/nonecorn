@@ -25,6 +25,40 @@ def _check_standard_config(config: Config) -> None:
     assert config.bind == ["127.0.0.1:5555"]
 
 
+@pytest.mark.parametrize(
+    "name,minimum,maximum",
+    [
+        ("h2_initial_window_size", 0, 2**31 - 1),
+        ("h2_max_inbound_frame_size", 2**14, 2**24 - 1),
+        ("h2_max_concurrent_streams", 0, 2**32 - 1),
+        ("h2_max_header_list_size", 0, 2**32 - 1),
+    ],
+)
+def test_h2_setting_limits(name: str, minimum: int, maximum: int) -> None:
+    config = Config.from_mapping({name: minimum})
+    assert getattr(config, name) == minimum
+    setattr(config, name, maximum)
+    assert getattr(config, name) == maximum
+    for invalid in (minimum - 1, maximum + 1, False, 16384.5, "16384"):
+        with pytest.raises(ValueError, match=name):
+            Config.from_mapping({name: invalid})
+        with pytest.raises(ValueError, match=name):
+            setattr(config, name, invalid)
+        assert getattr(config, name) == maximum
+
+
+def test_invalid_h2_config_sources(tmp_path: Path) -> None:
+    class InvalidConfig(Config):
+        h2_max_inbound_frame_size = 8192
+
+    with pytest.raises(ValueError, match="h2_max_inbound_frame_size"):
+        InvalidConfig()
+    path = tmp_path / "invalid.toml"
+    path.write_text("h2_initial_window_size = 2147483648")
+    with pytest.raises(ValueError, match="h2_initial_window_size"):
+        Config.from_toml(path)
+
+
 def test_config_from_pyfile() -> None:
     path = os.path.join(os.path.dirname(__file__), "assets/config.py")
     config = Config.from_pyfile(path)

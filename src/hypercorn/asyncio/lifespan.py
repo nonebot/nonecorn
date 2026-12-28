@@ -25,6 +25,7 @@ class Lifespan:
         self.app = app
         self.config = config
         self.startup = asyncio.Event()
+        self.startup_failed = False
         self.shutdown = asyncio.Event()
         self.app_queue: asyncio.Queue = asyncio.Queue(config.max_app_queue_size)
         self.supported = True
@@ -110,6 +111,7 @@ class Lifespan:
         elif message["type"] == "lifespan.shutdown.complete":
             self.shutdown.set()
         elif message["type"] == "lifespan.startup.failed":
+            self.startup_failed = True
             self.startup.set()
             raise LifespanFailureError("startup", message.get("message", ""))
         elif message["type"] == "lifespan.shutdown.failed":

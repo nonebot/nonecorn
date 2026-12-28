@@ -32,8 +32,26 @@ BYTES = 1
 OCTETS = 1
 SECONDS = 1.0
 
+# RFC 9113 section 6.5.2. SETTINGS values are unsigned 32-bit integers,
+# with narrower ranges for stream windows and frame payloads.
+H2_SETTING_LIMITS = {
+    "h2_initial_window_size": (0, 2**31 - 1),
+    "h2_max_inbound_frame_size": (2**14, 2**24 - 1),
+    "h2_max_concurrent_streams": (0, 2**32 - 1),
+    "h2_max_header_list_size": (0, 2**32 - 1),
+}
+
 FilePath = bytes | os.PathLike | str
 SocketKind = int | socket.SocketKind
+
+
+def validate_h2_setting(name: str, value: Any) -> int:
+    minimum, maximum = H2_SETTING_LIMITS[name]
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ValueError(
+            f"{name} must be an integer between {minimum} and {maximum}, got {value!r}"
+        )
+    return value
 
 
 @dataclass
@@ -78,6 +96,8 @@ class Config:
     group: int | None = None
     h11_max_incomplete_size = 16 * 1024 * BYTES
     h11_pass_raw_headers = False
+    http2_cleartext = "both"
+    h2_initial_window_size = 65535
     h2_max_concurrent_streams = 100
     h2_max_header_list_size = 2**16
     h2_max_inbound_frame_size = 2**14 * OCTETS
@@ -100,7 +120,7 @@ class Config:
     shutdown_timeout = 60 * SECONDS
     ssl_handshake_timeout = 60 * SECONDS
     startup_timeout = 60 * SECONDS
-    statsd_host: str | None = None
+    statsd_host: str | tuple[str, int] | None = None
     statsd_prefix = ""
     umask: int | None = None
     use_reloader = False
@@ -113,13 +133,27 @@ class Config:
     worker_class = "asyncio"
     workers = 1
     wsgi_drop_underscore_headers = True
+    wsgi_refuse_underscore_headers = False
     wsgi_max_body_size = 16 * 1024 * 1024 * BYTES
+
+    def __init__(self) -> None:
+        # A Config subclass can also supply settings as class attributes.
+        for name in H2_SETTING_LIMITS:
+            validate_h2_setting(name, getattr(self, name))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in H2_SETTING_LIMITS:
+            validate_h2_setting(name, value)
+        super().__setattr__(name, value)
 
     def set_cert_reqs(self, value: int) -> None:
         warnings.warn("Please use verify_mode instead", Warning)
         self.verify_mode = VerifyMode(value)
 
     cert_reqs = property(None, set_cert_reqs)
+
+    def http2_cleartext_mode(self, client: tuple[str, int] | None) -> str:
+        return self.http2_cleartext
 
     @property
     def log(self) -> Logger:

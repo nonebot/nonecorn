@@ -47,6 +47,7 @@ async def serve(
             app,
             mode=mode,
             wsgi_drop_underscore_headers=config.wsgi_drop_underscore_headers,
+            wsgi_refuse_underscore_headers=config.wsgi_refuse_underscore_headers,
             wsgi_max_body_size=config.wsgi_max_body_size,
         ),
         config,

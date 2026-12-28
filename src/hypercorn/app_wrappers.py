@@ -41,10 +41,12 @@ class WSGIWrapper:
         app: WSGIFramework,
         *,
         drop_underscore_headers: bool,
+        refuse_underscore_headers: bool = False,
         max_body_size: int,
     ) -> None:
         self.app = app
         self.drop_underscore_headers = drop_underscore_headers
+        self.refuse_underscore_headers = refuse_underscore_headers
         self.max_body_size = max_body_size
 
     async def __call__(
@@ -72,6 +74,11 @@ class WSGIWrapper:
         sync_spawn: Callable,
         call_soon: Callable,
     ) -> None:
+        if self.refuse_underscore_headers and any(b"_" in name for name, _ in scope["headers"]):
+            await send({"type": "http.response.start", "status": 400, "headers": []})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+
         body = bytearray()
         while True:
             message = await receive()
