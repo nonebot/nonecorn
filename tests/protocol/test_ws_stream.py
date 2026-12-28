@@ -310,12 +310,41 @@ async def test_handle_client_close(stream: WSStream, code: int, reason: str) -> 
     stream.app_put = AsyncMock()
     client = WSConnection(ConnectionType.CLIENT)
     await stream.handle(Data(1, client.send(CloseConnection(code=code, reason=reason))))
+    assert stream.app_state == AppState.CLOSED
+    client.receive_data(stream.send.await_args_list[-2].args[0].data)
+    assert list(client.events()) == [CloseConnection(code=code, reason=reason)]
     await stream.handle(StreamClosed(stream_id=1))
     await stream.app_send(None)
     stream.app_put.assert_awaited_once_with(
         {"type": "websocket.disconnect", "code": code, "reason": reason}
     )
     assert stream.send.await_args_list.count(call(StreamClosed(1))) == 1
+    stream.config.log.access.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_invalid_frame_closes_once(stream: WSStream) -> None:
+    await stream.handle(
+        Request(1, [(b"sec-websocket-version", b"13")], "2", "GET", b"/", ConnectionState({}))
+    )
+    await stream.app_send({"type": "websocket.accept"})
+    stream.app_put = AsyncMock()
+    stream.send = AsyncMock()
+
+    # A client frame without a mask triggers a protocol error in wsproto.
+    await stream.handle(Data(1, b"\x81\x00"))
+    assert stream.app_state == AppState.CLOSED
+    await stream.handle(StreamClosed(1))
+    await stream.app_send(None)
+    assert stream.send.await_args_list == [
+        call(Data(1, b"\x88\x02\x03\xea")),
+        call(StreamClosed(1)),
+    ]
+    stream.app_put.assert_awaited_once()
+    message = stream.app_put.await_args.args[0]
+    assert message["type"] == "websocket.disconnect"
+    assert message["code"] == 1002
+    assert message["reason"]
     stream.config.log.access.assert_awaited_once()
 
 

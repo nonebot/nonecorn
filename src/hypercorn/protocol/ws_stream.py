@@ -413,10 +413,14 @@ class WSStream:
         for event in self.connection.events():
             match event:
                 case CloseConnection():
+                    # Sending the reply can synchronously trigger StreamClosed.
+                    notify_app = self.app_state != AppState.CLOSED
+                    self.app_state = AppState.CLOSED
                     if self.connection.state == ConnectionState.REMOTE_CLOSING:
-                        # Sending the reply can synchronously trigger StreamClosed.
-                        self.app_state = AppState.CLOSED
                         await self._send_wsproto_event(event.response())
+                    elif self.connection.state == ConnectionState.OPEN:  # wsproto ParseFailed
+                        await self._send_wsproto_event(CloseConnection(code=event.code))
+                    if notify_app:
                         await self.app_put(
                             {
                                 "type": "websocket.disconnect",
