@@ -11,13 +11,18 @@ from aioquic.buffer import Buffer
 from aioquic.h3.connection import H3_ALPN
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
-from aioquic.quic.events import HandshakeCompleted, PingAcknowledged, QuicEvent
+from aioquic.quic.events import (
+    ConnectionTerminated,
+    HandshakeCompleted,
+    PingAcknowledged,
+    QuicEvent,
+)
 from aioquic.quic.packet import encode_quic_version_negotiation, pull_quic_header, QuicPacketType
 
 from hypercorn.asyncio.worker_context import WorkerContext
 from hypercorn.config import Config
-from hypercorn.events import RawData
-from hypercorn.protocol.quic import QuicProtocol
+from hypercorn.events import Closed, RawData
+from hypercorn.protocol.quic import _Connection, QuicProtocol
 from hypercorn.typing import ConnectionState
 
 ASSETS = Path(__file__).parent.parent / "assets"
@@ -77,6 +82,38 @@ async def test_version_negotiation_not_answered(protocol: QuicProtocol) -> None:
 
     protocol.send.assert_not_called()  # type: ignore
     assert protocol.idle
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["server", "peer", "timer"])
+async def test_close_multiple_connection_ids(protocol: QuicProtocol, source: str) -> None:
+    quic, task, h3 = MagicMock(), AsyncMock(), AsyncMock()
+    connection = _Connection({b"first", b"second"}, quic, task, h3)
+    for cid in connection.cids:
+        protocol.connections[cid] = connection
+
+    if source == "server":
+        await protocol.handle(Closed())
+    else:
+        quic.next_event.side_effect = [
+            ConnectionTerminated(error_code=0, frame_type=None, reason_phrase=""),
+            None,
+        ]
+        if source == "timer":
+            await protocol._handle_timer(protocol.context.time(), connection)
+        else:
+            await protocol._handle_events(connection, CLIENT_ADDRESS)
+
+    assert protocol.idle
+    assert not connection.cids
+    h3.close.assert_awaited_once_with()
+    h3.handle.assert_not_awaited()
+    if source == "timer":
+        task.stop.assert_not_awaited()
+    else:
+        task.stop.assert_awaited_once_with()
+    await protocol.send_all(connection)
+    task.restart.assert_not_awaited()
 
 
 @pytest.mark.asyncio

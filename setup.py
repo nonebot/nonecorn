@@ -30,7 +30,7 @@ TESTS_REQUIRE = [
 
 setup(
     name="nonecorn",
-    version="0.18.0",
+    version="0.19.0",
     python_requires=">=3.13",
     description="A ASGI Server forked from hypercorn with more extra feature beyond ASGI",
     long_description=long_description,
@@ -57,7 +57,7 @@ setup(
     py_modules=["hypercorn"],
     install_requires=INSTALL_REQUIRES,
     extras_require={
-        "h3": ["aioquic >= 0.9.0, < 1.0"],
+        "h3": ["aioquic >= 1.2.0, < 2"],
         "tests": TESTS_REQUIRE,
         "trio": ["trio >= 0.11.0"],
         "uvloop": ["uvloop"],

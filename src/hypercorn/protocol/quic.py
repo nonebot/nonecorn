@@ -106,14 +106,29 @@ class QuicProtocol:
                 connection.quic.receive_datagram(event.data, event.address, now=self.context.time())
                 await self._handle_events(connection, event.address)
         elif isinstance(event, Closed):
-            pass
+            # A single connection can be registered under several connection IDs.
+            for connection in list(self.connections.values()):
+                await self._close_connection(connection)
+
+    async def _close_connection(self, connection: _Connection, *, from_timer: bool = False) -> None:
+        if not connection.cids:
+            return
+        for cid in connection.cids:
+            del self.connections[cid]
+        connection.cids.clear()
+        if not from_timer:
+            await connection.task.stop()
+        if connection.h3 is not None:
+            await connection.h3.close()
 
     async def send_all(self, connection: _Connection) -> None:
+        if not connection.cids:
+            return  # A closed connection must not restart its timer.
         for data, address in connection.quic.datagrams_to_send(now=self.context.time()):
             await self.send(RawData(data=data, address=address))
 
         timer = connection.quic.get_timer()
-        if timer is not None:
+        if timer is not None and connection.cids:
             await connection.task.restart(
                 self.task_group, partial(self._handle_timer, timer, connection)
             )
@@ -124,10 +139,8 @@ class QuicProtocol:
         event = connection.quic.next_event()
         while event is not None:
             if isinstance(event, ConnectionTerminated):
-                await connection.task.stop()
-                for cid in connection.cids:
-                    del self.connections[cid]
-                connection.cids = set()
+                await self._close_connection(connection, from_timer=client is None)
+                return
             elif isinstance(event, ProtocolNegotiated):
                 connection.h3 = H3Protocol(
                     self.app,
