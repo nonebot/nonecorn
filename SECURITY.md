@@ -4,7 +4,7 @@
 
 If you find a security issue please report via Github's *Report a
 vulnerability* button in the
-[Security](https://github.com/pgjones/hyerpcorn/security) section.
+[Security](https://github.com/pgjones/hypercorn/security) section.
 
 Please write the report in English, with a minimal reproduction.
 
