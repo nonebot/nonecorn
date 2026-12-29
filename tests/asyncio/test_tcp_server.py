@@ -12,7 +12,29 @@ from hypercorn.asyncio.worker_context import WorkerContext
 from hypercorn.config import Config
 from hypercorn.events import RawData, ZeroCopySend
 from .helpers import MemoryReader, MemoryWriter
-from ..helpers import assert_half_close_response, echo_framework
+from ..helpers import assert_half_close_response, assert_http2_idle_close, echo_framework
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["timeout", "shutdown", "connect"])
+async def test_http2_idle_close(mode: str) -> None:
+    reader, writer = MemoryReader(), MemoryWriter(http2=True)
+    config = Config.from_mapping(keep_alive_timeout=10 if mode == "shutdown" else 0.1)
+    server = TCPServer(
+        ASGIWrapper(echo_framework),
+        asyncio.get_running_loop(),
+        config,
+        WorkerContext(None),
+        {},
+        reader,  # type: ignore
+        writer,  # type: ignore
+    )
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(server.run())
+        try:
+            await assert_http2_idle_close(mode, server.context, reader.send, writer.receive)
+        finally:
+            reader.close()
 
 
 @pytest.mark.asyncio

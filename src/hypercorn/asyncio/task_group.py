@@ -19,6 +19,7 @@ async def _handle(
     send: Callable[[ASGISendEvent | None], Awaitable[None]],
     sync_spawn: Callable,
     call_soon: Callable,
+    close_receive: Callable[[], None],
 ) -> None:
     try:
         await app(scope, receive, send, sync_spawn, call_soon)
@@ -35,6 +36,7 @@ async def _handle(
     except Exception:
         await config.log.exception("An error has occurred within the ASGI Framework")
     finally:
+        close_receive()
         await send(None)
 
 
@@ -51,6 +53,30 @@ class TaskGroup:
         send: Callable[[ASGISendEvent | None], Awaitable[None]],
     ) -> Callable[[ASGIReceiveEvent], Awaitable[None]]:
         app_queue: asyncio.Queue[ASGIReceiveEvent] = asyncio.Queue(config.max_app_queue_size)
+        disconnect: ASGIReceiveEvent | None = None
+
+        async def receive() -> ASGIReceiveEvent:
+            try:
+                return await app_queue.get()
+            except asyncio.QueueShutDown:
+                if disconnect is None:
+                    raise
+                # Repeated receive() calls after disconnect must remain cancellable.
+                await asyncio.sleep(0)
+                return disconnect
+
+        async def put(message: ASGIReceiveEvent) -> None:
+            nonlocal disconnect
+            if message["type"] in {"http.disconnect", "websocket.disconnect"}:
+                # Terminal events need no queue slot. Drain WebSocket messages in
+                # order, but discard unread HTTP uploads after an early response.
+                disconnect = message
+                app_queue.shutdown(immediate=message["type"] == "http.disconnect")
+                return
+            try:
+                await app_queue.put(message)
+            except asyncio.QueueShutDown:
+                pass
 
         def _call_soon(func: Callable, *args: Any) -> Any:
             future = asyncio.run_coroutine_threadsafe(func(*args), self._loop)
@@ -61,12 +87,13 @@ class TaskGroup:
             app,
             config,
             scope,
-            app_queue.get,
+            receive,
             send,
             partial(self._loop.run_in_executor, None),
             _call_soon,
+            app_queue.shutdown,
         )
-        return app_queue.put
+        return put
 
     def spawn(self, func: Callable, *args: Any) -> None:
         self._task_group.create_task(func(*args))

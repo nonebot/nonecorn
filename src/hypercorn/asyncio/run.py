@@ -71,6 +71,14 @@ async def worker_serve(
     if config.max_requests is not None:
         max_requests = config.max_requests + randint(0, config.max_requests_jitter)
     context = WorkerContext(max_requests)
+    clients: set[asyncio.StreamWriter] = set()
+    transports: list[asyncio.DatagramTransport] = []
+    abort_handle: asyncio.TimerHandle | None = None
+
+    def abort_clients() -> None:
+        # Cancellation alone can leave drain() or wait_closed() waiting on the peer.
+        for writer in clients:
+            writer.transport.abort()
 
     async with asyncio.TaskGroup() as lifespan_task_group:
         lifespan_task = lifespan_task_group.create_task(lifespan.handle_lifespan())
@@ -90,6 +98,7 @@ async def worker_serve(
                         loop=loop,
                         sockets=sockets,
                         task_group=server_task_group,
+                        clients=clients,
                     )
 
                     try:
@@ -110,14 +119,18 @@ async def worker_serve(
                         for server in servers:
                             server.close()
 
-                        for transport in transports:
-                            transport.close()
-
-                        server_timeout.reschedule(loop.time() + config.graceful_timeout)
+                        deadline = loop.time() + config.graceful_timeout
+                        server_timeout.reschedule(deadline)
+                        abort_handle = loop.call_at(deadline, abort_clients)
 
         except TimeoutError:
             pass
         finally:
+            if abort_handle is not None:
+                abort_handle.cancel()
+            # Existing QUIC streams share the listener's transport until the drain ends.
+            for transport in transports:
+                transport.close()
             await lifespan.wait_for_shutdown()
             lifespan_task.cancel()
             await lifespan_task
@@ -132,6 +145,7 @@ async def _create_servers(
     loop: asyncio.AbstractEventLoop,
     sockets: Sockets | None,
     task_group: asyncio.TaskGroup,
+    clients: set[asyncio.StreamWriter],
 ) -> tuple[list[asyncio.Server], list[asyncio.DatagramTransport]]:
     if sockets is None:
         sockets = config.create_sockets()
@@ -142,9 +156,14 @@ async def _create_servers(
         ssl_handshake_timeout = config.ssl_handshake_timeout
 
     def _server_callback(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task_group.create_task(
+        if context.terminated.is_set():
+            writer.transport.abort()
+            return
+        clients.add(writer)
+        task = task_group.create_task(
             TCPServer(app, loop, config, context, lifespan_state, reader, writer).run()
         )
+        task.add_done_callback(lambda _: clients.discard(writer))
 
     servers = []
     for sock in sockets.secure_sockets:

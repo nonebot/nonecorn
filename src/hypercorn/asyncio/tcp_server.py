@@ -114,7 +114,7 @@ class TCPServer:
                                 await self.zerocopysend(event.file, event.offset, event.count)
                 except (ConnectionError, RuntimeError):
                     await self.protocol.handle(Closed())
-            case Updated():
+            case Updated() if not self.writer.is_closing():
                 if event.idle:
                     await self.idle_task.restart(self._task_group, self._idle_timeout)
                 else:
@@ -169,8 +169,10 @@ class TCPServer:
             await self.idle_task.stop()
 
     async def _initiate_server_close(self) -> None:
-        await self.protocol.handle(Closed())
-        self.writer.close()
+        try:
+            await self.protocol.handle(Closed(graceful=True))
+        finally:
+            self.writer.close()
 
     async def _idle_timeout(self) -> None:
         try:

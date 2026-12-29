@@ -57,16 +57,18 @@ class H3Protocol:
             if isinstance(event, HeadersReceived):
                 if not self.context.terminated.is_set():
                     await self._create_stream(event)
-                    if event.stream_ended:
+                    if event.stream_ended and event.stream_id in self.streams:
                         await self.streams[event.stream_id].handle(
                             EndBody(stream_id=event.stream_id, headers=event.headers)
                         )
             elif isinstance(event, DataReceived):
-                await self.streams[event.stream_id].handle(
-                    Body(stream_id=event.stream_id, data=event.data)
-                )
-                if event.stream_ended:
-                    await self.streams[event.stream_id].handle(EndBody(stream_id=event.stream_id))
+                stream = self.streams.get(event.stream_id)
+                if stream is None:
+                    continue
+                await stream.handle(Body(stream_id=event.stream_id, data=event.data))
+                # A WebSocket close frame can release the stream before the FIN.
+                if event.stream_ended and event.stream_id in self.streams:
+                    await stream.handle(EndBody(stream_id=event.stream_id))
 
     async def stream_send(self, event: StreamEvent) -> None:
         if isinstance(event, (InformationalResponse, Response)):
@@ -87,7 +89,8 @@ class H3Protocol:
             if isinstance(event, EndBody) and event.headers:
                 self.connection.send_headers(event.stream_id, event.headers, end_stream=True)
             else:
-                self.connection.send_data(event.stream_id, b"", end_stream=True)
+                data = event.data if isinstance(event, EndData) else b""
+                self.connection.send_data(event.stream_id, data, end_stream=True)
             await self.send()
         elif isinstance(event, TrailerHeadersSend):
             self.connection.send_headers(event.stream_id, event.headers, event.end_stream)

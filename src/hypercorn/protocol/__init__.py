@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from .h2 import H2Protocol
 from .h11 import H2CProtocolRequiredError, H2ProtocolAssumedError, H11Protocol
 from ..config import Config
-from ..events import Event, RawData
+from ..events import Event, RawData, Updated
 from ..typing import AppWrapper, ConnectionState, TaskGroup, WorkerContext
 
 
@@ -81,6 +81,9 @@ class ProtocolWrapper:
                 self.send,
             )
             await self.protocol.initiate()
+            # h11 stopped the idle timer for the HTTP/2 connection preface.
+            # The client may wait before opening its first stream.
+            await self.send(Updated(idle=True))
             if error.data != b"":
                 return await self.protocol.handle(RawData(data=error.data))
         except H2CProtocolRequiredError as error:

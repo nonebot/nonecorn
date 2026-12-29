@@ -18,9 +18,9 @@ async def test_spawn_app(http_scope: HTTPScope) -> None:
     async def _echo_app(scope: Scope, receive: Callable, send: Callable) -> None:
         while True:
             message = await receive()
-            if message is None:
-                return
             await send(message)
+            if message["type"] == "http.disconnect":
+                return
 
     app_queue: asyncio.Queue = asyncio.Queue()
     async with TaskGroup(event_loop) as task_group:
@@ -29,7 +29,35 @@ async def test_spawn_app(http_scope: HTTPScope) -> None:
         )
         await put({"type": "http.disconnect"})
         assert (await app_queue.get()) == {"type": "http.disconnect"}
-        await put(None)
+        assert await app_queue.get() is None
+
+
+@pytest.mark.asyncio
+async def test_http_disconnect_wakes_blocked_upload(http_scope: HTTPScope) -> None:
+    ready = asyncio.Event()
+    received = []
+
+    async def app(scope: Scope, receive: Callable, send: Callable) -> None:
+        await ready.wait()
+        received.extend([await receive(), await receive()])
+
+    async with asyncio.timeout(2), TaskGroup(asyncio.get_running_loop()) as tasks:
+        put = await tasks.spawn_app(
+            ASGIWrapper(app),
+            Config.from_mapping(max_app_queue_size=1),
+            http_scope,
+            asyncio.Queue().put,
+        )
+        await put({"type": "http.request", "body": b"x", "more_body": True})
+        blocked = asyncio.create_task(
+            put({"type": "http.request", "body": b"y", "more_body": True})
+        )
+        await asyncio.sleep(0)
+        assert not blocked.done()
+        await put({"type": "http.disconnect"})
+        await blocked
+        ready.set()
+    assert received == [{"type": "http.disconnect"}, {"type": "http.disconnect"}]
 
 
 @pytest.mark.asyncio

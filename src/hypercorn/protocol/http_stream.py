@@ -71,7 +71,7 @@ class HTTPStream:
         tls: dict | None = None,
     ) -> None:
         self.app = app
-        self.app_put: Callable[[ASGIReceiveEvent], Awaitable[None]]
+        self.app_put: Callable[[ASGIReceiveEvent], Awaitable[None]] | None = None
         self.app_state = AppState.OPEN
         self.client = client
         self.closed = False
@@ -88,6 +88,7 @@ class HTTPStream:
         self.tls = tls
         self._trailers_only = False
         self._stream_closed_sent = False
+        self._disconnect_pending = False
         self._trailer_headers: list[tuple[bytes, bytes]] = []
 
     @property
@@ -97,16 +98,19 @@ class HTTPStream:
     async def handle(self, event: Event) -> None:
         match event, self.app_state:
             case Body(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
+                assert self.app_put is not None
                 await self.app_put(
                     {"type": "http.request", "body": bytes(event.data), "more_body": True}
                 )
             case Body(), AppState.CLOSED:
                 pass  # Ignore as app has finished
             case EndBody(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
+                assert self.app_put is not None
                 await self.app_put({"type": "http.request", "body": b"", "more_body": False})
                 if event.headers:
                     await self.app_put({"type": "http.request.trailers", "headers": event.headers})
             case TrailerHeadersSend(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
+                assert self.app_put is not None
                 await self.app_put({"type": "http.request.trailers", "headers": event.headers})
             case EndBody() | TrailerHeadersSend(), AppState.CLOSED:
                 pass  # Ignore as app has finished
@@ -147,6 +151,8 @@ class HTTPStream:
                     self.app_put = await self.task_group.spawn_app(
                         self.app, self.config, self.scope, self.app_send
                     )
+                    if self._disconnect_pending:
+                        await self._notify_disconnect()
                 else:
                     await self._send_error_response(404)
                     await self._close_stream()
@@ -156,7 +162,7 @@ class HTTPStream:
             case StreamClosed(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
                 self.app_state = AppState.CLOSED
                 self.closed = True
-                await self.app_put({"type": "http.disconnect"})
+                await self._notify_disconnect()
                 await self.config.log.access(self.scope, None, time() - self.start_time)
             case _, _:
                 original_state = self.app_state
@@ -332,7 +338,15 @@ class HTTPStream:
         self.app_state = AppState.CLOSED
         for event in events:
             await self.send(event)
+        # The app may call receive() again before it returns and releases the stream.
+        await self._notify_disconnect()
         await self.config.log.access(self.scope, self.response, time() - self.start_time)
+
+    async def _notify_disconnect(self) -> None:
+        # An eager app can finish its response before spawn_app returns.
+        self._disconnect_pending = self.app_put is None
+        if self.app_put is not None:
+            await self.app_put({"type": "http.disconnect"})
 
     async def _close_stream(self) -> None:
         # Release the stream when the app exits, after the final frame has been sent.

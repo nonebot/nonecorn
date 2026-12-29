@@ -10,7 +10,7 @@ import pytest_asyncio
 from _pytest.monkeypatch import MonkeyPatch
 
 import hypercorn.protocol.h11
-from hypercorn.asyncio.worker_context import EventWrapper
+from hypercorn.asyncio.worker_context import EventWrapper, WorkerContext
 from hypercorn.config import Config
 from hypercorn.events import Closed, RawData, Updated
 from hypercorn.protocol.events import Body, Data, EndBody, EndData, Request, Response, StreamClosed
@@ -137,6 +137,38 @@ async def test_protocol_send_stream_closed(
     await protocol.stream_send(StreamClosed(stream_id=1))
     protocol.send.assert_called()  # type: ignore
     assert protocol.send.call_args_list[3] == call(expected)  # type: ignore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_http10_eof_before_app_exit(protocol: H11Protocol, shutdown: bool) -> None:
+    send = AsyncMock()
+    protocol.send = send
+    await protocol.handle(RawData(b"GET / HTTP/1.0\r\n\r\n"))
+    if shutdown:
+        protocol.context.terminated = EventWrapper()
+        await protocol.context.terminated.set()
+    await protocol.stream_send(Response(1, [], 200))
+    await protocol.stream_send(Body(1, b"hello"))
+    assert call(Closed()) not in send.await_args_list
+    await protocol.stream_send(EndBody(1))
+    assert send.await_args_list[-1] == call(Closed())
+    await protocol.stream_send(StreamClosed(1))
+    assert send.await_args_list.count(call(Closed())) == 1
+
+
+@pytest.mark.asyncio
+async def test_http10_rejected_upload_does_not_wait_for_body(protocol: H11Protocol) -> None:
+    send = AsyncMock()
+    protocol.send = send
+    await protocol.handle(RawData(b"POST / HTTP/1.0\r\nContent-Length: 100\r\n\r\nabc"))
+    await protocol.stream_send(Response(1, [], 413))
+    await protocol.stream_send(Body(1, b"too large"))
+    assert call(Closed()) not in send.await_args_list
+    await protocol.stream_send(EndBody(1))
+    assert send.await_args_list[-1] == call(Closed())
+    await protocol.stream_send(StreamClosed(1))
+    assert send.await_args_list.count(call(Closed())) == 1
 
 
 @pytest.mark.asyncio
@@ -303,6 +335,43 @@ async def test_protocol_handle_send_client_error(protocol: H11Protocol) -> None:
     await protocol.handle(RawData(data=b"some body"))
     # This next line should not cause an error
     await protocol.stream_send(Response(stream_id=1, status_code=200, headers=[]))
+
+
+@pytest.mark.asyncio
+async def test_late_app_exit_does_not_close_next_request() -> None:
+    tasks = AsyncMock()
+    first_put = AsyncMock()
+    second_put = AsyncMock()
+    tasks.spawn_app.side_effect = [first_put, second_put]
+    protocol = H11Protocol(
+        AsyncMock(),
+        Config(),
+        WorkerContext(None),
+        tasks,
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        AsyncMock(),
+    )
+    await protocol.handle(
+        RawData(b"POST /first HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\n")
+    )
+    first = protocol.stream
+    assert isinstance(first, HTTPStream)
+    await first.app_send({"type": "http.response.start", "status": 200, "headers": []})
+    await first.app_send({"type": "http.response.body", "body": b"first", "more_body": False})
+    # The first app is doing background work while the request body finishes.
+    await protocol.handle(RawData(b"xGET /second HTTP/1.1\r\nHost: test\r\n\r\n"))
+    second = protocol.stream
+    assert isinstance(second, HTTPStream) and second is not first
+    await first.app_send(None)
+    assert protocol.stream is second
+    assert not second.closed
+    second_put.assert_awaited_once_with({"type": "http.request", "body": b"", "more_body": False})
+    await second.app_send({"type": "http.response.start", "status": 200, "headers": []})
+    await second.app_send({"type": "http.response.body", "body": b"second", "more_body": False})
+    await second.app_send(None)
 
 
 @pytest.mark.asyncio

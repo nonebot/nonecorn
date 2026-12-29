@@ -20,6 +20,7 @@ async def _handle(
     send: Callable[[ASGISendEvent | None], Awaitable[None]],
     sync_spawn: Callable,
     call_soon: Callable,
+    close_receive: Callable[[], None],
 ) -> None:
     try:
         await app(scope, receive, send, sync_spawn, call_soon)
@@ -36,6 +37,7 @@ async def _handle(
     except Exception:
         await config.log.exception("An error has occurred within the ASGI Framework")
     finally:
+        close_receive()
         await send(None)
 
 
@@ -54,17 +56,47 @@ class TaskGroup:
         app_send_channel, app_receive_channel = trio.open_memory_channel[ASGIReceiveEvent](
             config.max_app_queue_size
         )
+        disconnect: ASGIReceiveEvent | None = None
+
+        async def receive() -> ASGIReceiveEvent:
+            try:
+                return await app_receive_channel.receive()
+            except (trio.ClosedResourceError, trio.EndOfChannel):
+                if disconnect is None:
+                    raise
+                # A closed channel can raise without giving other tasks a turn.
+                await trio.lowlevel.checkpoint()
+                return disconnect
+
+        async def put(message: ASGIReceiveEvent) -> None:
+            nonlocal disconnect
+            if message["type"] == "websocket.disconnect":
+                # Closing the sender preserves queued frames without waiting for space.
+                disconnect = message
+                app_send_channel.close()
+                return
+            if message["type"] == "http.disconnect":
+                # Drop unread request data and wake any blocked sender or receiver.
+                disconnect = message
+                app_receive_channel.close()
+                return
+            try:
+                await app_send_channel.send(message)
+            except (trio.BrokenResourceError, trio.ClosedResourceError):
+                pass
+
         self._nursery.start_soon(
             _handle,
             app,
             config,
             scope,
-            app_receive_channel.receive,
+            receive,
             send,
             trio.to_thread.run_sync,
             trio.from_thread.run,
+            app_receive_channel.close,
         )
-        return app_send_channel.send
+        return put
 
     def spawn(self, func: Callable, *args: Any) -> None:
         self._nursery.start_soon(func, *args)

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Awaitable, Callable
+from typing import cast
 
 import h2
 import h2.connection
+import h2.errors
 import h2.events
 import h2.exceptions
 import priority
@@ -32,6 +35,8 @@ BUFFER_HIGH_WATER = 2 * 2**14  # Twice the default max frame size (two frames wo
 BUFFER_LOW_WATER = BUFFER_HIGH_WATER // 2
 DEFAULT_STREAM_WINDOW = 65535
 
+type _StreamInput = bytes | bytearray | Request | EndBody | TrailerHeadersSend
+
 
 class BufferCompleteError(Exception):
     pass
@@ -40,8 +45,9 @@ class BufferCompleteError(Exception):
 class StreamBuffer:
     def __init__(self, event_class: type[IOEvent]) -> None:
         self.buffer = bytearray()
+        self._pending_pong_size = 0
         self.trailers: list[tuple[bytes, bytes]] = []
-        self._complete = False
+        self.end_stream_queued = False
         self._is_empty = event_class()
         self._closed = event_class()
         self._paused = event_class()
@@ -49,15 +55,20 @@ class StreamBuffer:
     async def drain(self) -> None:
         await self._is_empty.wait()
 
-    def set_complete(self) -> None:
-        self._complete = True
+    def set_complete(self, final_data: bytes = b"") -> None:
+        if self.end_stream_queued:
+            raise BufferCompleteError()
+        # A single WebSocket Close frame can follow buffered data even at
+        # high water. Only the sender may wait for window credit to drain it.
+        self.buffer.extend(final_data)
+        self.end_stream_queued = True
 
     async def wait_closed(self) -> None:
         # An empty buffer can still have a final frame waiting to be flushed.
         await self._closed.wait()
 
     async def close(self) -> None:
-        self._complete = True
+        self.end_stream_queued = True
         self.buffer = bytearray()
         await self._is_empty.set()
         await self._paused.set()
@@ -65,14 +76,23 @@ class StreamBuffer:
 
     @property
     def complete(self) -> bool:
-        return self._complete and len(self.buffer) == 0
+        return self.end_stream_queued and len(self.buffer) == 0
 
-    async def push(self, data: bytes) -> None:
-        if self._complete:
+    async def push(self, data: bytes, *, automatic_pong: bool = False) -> None:
+        if self.end_stream_queued:
             raise BufferCompleteError()
+        # RFC 6455 section 5.5.3 allows replying only to the latest pending Ping.
+        # Only replace an intact automatic Pong at the very end of the buffer.
+        if automatic_pong and self._pending_pong_size:
+            del self.buffer[-self._pending_pong_size :]
+        self._pending_pong_size = 0
         self.buffer.extend(data)
         await self._is_empty.clear()
         if len(self.buffer) >= BUFFER_HIGH_WATER:
+            if automatic_pong:
+                # The reader must stay free to process WINDOW_UPDATE.
+                self._pending_pong_size = len(data)
+                return
             await self._paused.clear()
             await self._paused.wait()
 
@@ -80,6 +100,8 @@ class StreamBuffer:
         length = min(len(self.buffer), max_length)
         data = bytes(self.buffer[:length])
         del self.buffer[:length]
+        if len(self.buffer) < self._pending_pong_size:
+            self._pending_pong_size = 0
         if len(self.buffer) < BUFFER_LOW_WATER:
             await self._paused.set()
         if len(self.buffer) == 0:
@@ -96,7 +118,8 @@ class _ServerConnection(h2.connection.H2Connection):
         if window < DEFAULT_STREAM_WINDOW:
             # Queue the reduction for h2 to apply to existing and future streams
             # on ACK. This must precede creation of stream 1 during h2c upgrade.
-            initial = dict(self.local_settings)
+            # Our local settings only contain standard codes, unlike peer settings.
+            initial = cast(dict[h2.settings.SettingCodes, int], dict(self.local_settings))
             del initial[h2.settings.SettingCodes.INITIAL_WINDOW_SIZE]
             self.local_settings = h2.settings.Settings(client=False, initial_values=initial)
             self.local_settings.initial_window_size = window
@@ -143,11 +166,15 @@ class H2Protocol:
         )
 
         self.keep_alive_requests = 0
+        self._last_request_id = 0
         self.send = send
         self.server = server
         self.ssl = ssl
         self.streams: dict[int, HTTPStream | WSStream] = {}
         self._pending_windows: set[int] = set()
+        self._inputs: dict[int, deque[_StreamInput]] = {}
+        self._connection_credit = 0
+        self._stream_credit: dict[int, int] = {}
         # The below are used by the sending task
         self.has_data = self.context.event_class()
         self.priority = priority.PriorityTree()
@@ -156,7 +183,26 @@ class H2Protocol:
 
     @property
     def idle(self) -> bool:
-        return len(self.streams) == 0 or all(stream.idle for stream in self.streams.values())
+        # A WebSocket can release its app before the sender flushes its Close frame.
+        return not self.streams and not self.stream_buffers
+
+    @property
+    def _draining(self) -> bool:
+        # A zero limit disables reuse, but still allows the first request.
+        return self.context.terminated.is_set() or self.keep_alive_requests >= max(
+            1, self.config.keep_alive_max_requests
+        )
+
+    async def _update_idle(self) -> None:
+        if self.closed:
+            return
+        if self.idle and self._draining:
+            # An idle timer would close the transport immediately during shutdown.
+            # Flush GOAWAY first, then explicitly close the transport.
+            await self._close()
+            await self.send(Closed())
+        else:
+            await self.send(Updated(idle=self.idle))
 
     async def initiate(
         self, headers: list[tuple[bytes, bytes]] | None = None, settings: bytes | None = None
@@ -166,24 +212,31 @@ class H2Protocol:
         else:
             self.connection.initiate_connection()
         await self._flush()
+        self.task_group.spawn(self.send_task)
         if headers is not None:
+            await self.send(Updated(idle=False))
             event = h2.events.RequestReceived(stream_id=1, headers=headers)
             await self._create_stream(event)
-            await self.streams[event.stream_id].handle(EndBody(stream_id=event.stream_id))
-        self.task_group.spawn(self.send_task)
+            await self._end_input(event.stream_id)
 
     async def send_task(self) -> None:
         # This should be run in a separate task to the rest of this
         # class. This allows it separately choose when to send,
         # crucially in what order.
-        while not self.closed:
-            try:
-                stream_id = next(self.priority)
-            except priority.DeadlockError:
-                await self.has_data.wait()
-                await self.has_data.clear()
-            else:
-                await self._send_data(stream_id)
+        try:
+            while not self.closed:
+                try:
+                    stream_id = next(self.priority)
+                except priority.DeadlockError:
+                    await self.has_data.wait()
+                    await self.has_data.clear()
+                else:
+                    await self._send_data(stream_id)
+        finally:
+            # An app may still send its final body or trailers during cancellation.
+            # Once the sender exits, no flow-control update can drain these buffers.
+            for stream_id in list(self.stream_buffers):
+                await self._close_buffer(stream_id)
 
     async def _send_data(self, stream_id: int) -> None:
         try:
@@ -218,6 +271,8 @@ class H2Protocol:
             # data, not a problem - just force close it.
             pass
         await self._close_buffer(stream_id)
+        if stream_id not in self.streams:
+            await self._update_idle()
 
     async def _close_buffer(self, stream_id: int) -> None:
         buffer = self.stream_buffers.pop(stream_id, None)
@@ -226,9 +281,11 @@ class H2Protocol:
             await buffer.close()
 
     async def handle(self, event: Event) -> None:
+        if self.closed:
+            return
         match event:
-            case Closed():
-                await self._close(send_goaway=False)
+            case Closed(graceful=graceful):
+                await self._close(send_goaway=graceful)
             case RawData(data=b""):
                 await self._close()
             case RawData():
@@ -261,7 +318,9 @@ class H2Protocol:
                     buffer = self.stream_buffers[event.stream_id]
                     self.priority.unblock(event.stream_id)
                     await self.has_data.set()
-                    await buffer.push(event.data)
+                    await buffer.push(
+                        event.data, automatic_pong=isinstance(event, Data) and event.automatic_pong
+                    )
                     if event.flush:
                         await buffer.drain()
                 case StreamZeroCopySend():
@@ -272,20 +331,29 @@ class H2Protocol:
                         buffer.trailers.extend(event.headers)
                     if isinstance(event, TrailerHeadersSend) and not event.end_stream:
                         return
-                    buffer.set_complete()
+                    buffer.set_complete(event.data if isinstance(event, EndData) else b"")
                     self.priority.unblock(event.stream_id)
                     await self.has_data.set()
-                    await buffer.wait_closed()
+                    # The reader must remain free to process WINDOW_UPDATE frames.
+                    if not isinstance(event, EndData) or event.wait_for_flush:
+                        await buffer.wait_closed()
                 case Request():
                     await self._create_server_push(event.stream_id, event.raw_path, event.headers)
                 case StreamClosed():
                     await self._close_stream(event.stream_id)
-                    idle = len(self.streams) == 0 or all(
-                        stream.idle for stream in self.streams.values()
-                    )
-                    await self.send(Updated(idle=idle))
-                    if idle and self.context.terminated.is_set():
-                        await self._close()
+                    buffer = self.stream_buffers.get(event.stream_id)
+                    if buffer is not None and not buffer.end_stream_queued:
+                        # The app exited mid-response. No final frame will follow.
+                        self._clear_stream_credit(event.stream_id)
+                        await self._close_buffer(event.stream_id)
+                        try:
+                            self.connection.reset_stream(
+                                event.stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR
+                            )
+                        except h2.exceptions.StreamClosedError:
+                            pass
+                        await self._flush()
+                    await self._update_idle()
         except (
             BufferCompleteError,
             KeyError,
@@ -297,41 +365,42 @@ class H2Protocol:
             return
 
     async def _handle_events(self, events: list[h2.events.Event]) -> None:
+        # h2 has already applied the whole batch, including any resets or
+        # END_STREAM frames. Defer WINDOW_UPDATE until we have seen those too.
+        credits: dict[int, int] = {}
         for event in events:
+            if self.closed:
+                return
             if isinstance(event, h2.events.RequestReceived):
-                if self.context.terminated.is_set():
-                    self.connection.reset_stream(event.stream_id)
-                    self.connection.update_settings(
-                        {h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 0}
-                    )
+                if self._draining:
+                    try:
+                        self.connection.reset_stream(
+                            event.stream_id, h2.errors.ErrorCodes.REFUSED_STREAM
+                        )
+                    except h2.exceptions.StreamClosedError:
+                        pass  # A reset arrived in the same batch as the request.
+                    if self.idle:
+                        await self._update_idle()
                 else:
-                    await self._create_stream(event)
-                    if (
-                        self.config.h2_initial_window_size == 0
-                        and event.stream_ended is None
-                        and event.stream_id in self.streams
-                    ):
-                        self._pending_windows.add(event.stream_id)
                     await self.send(Updated(idle=False))
-
-                if self.keep_alive_requests >= self.config.keep_alive_max_requests:
-                    self.connection.close_connection()
-                    self._pending_windows.clear()
+                    await self._create_stream(event)
             elif isinstance(event, h2.events.DataReceived):
-                if event.stream_id in self.streams:  # Not present if response already sent
-                    await self.streams[event.stream_id].handle(
-                        Body(stream_id=event.stream_id, data=event.data)
-                    )
-                self.connection.acknowledge_received_data(
-                    event.flow_controlled_length, event.stream_id
-                )
+                # One stalled upload must not consume other streams' connection credit.
+                self._connection_credit += event.flow_controlled_length
+                credit = event.flow_controlled_length
+                if event.data and event.stream_id in self.streams:
+                    self._queue_input(event.stream_id, event.data)
+                    credit -= len(event.data)
+                # Padding and data discarded after an early response need no queue space.
+                if credit:
+                    credits[event.stream_id] = credits.get(event.stream_id, 0) + credit
             elif isinstance(event, h2.events.StreamEnded):
-                self._pending_windows.discard(event.stream_id)
-                if event.stream_id in self.streams:  # Not present if response already sent
-                    await self.streams[event.stream_id].handle(EndBody(stream_id=event.stream_id))
+                await self._end_input(event.stream_id)
             elif isinstance(event, h2.events.StreamReset):
+                self._clear_stream_credit(event.stream_id)
                 await self._close_buffer(event.stream_id)
                 await self._close_stream(event.stream_id)
+                await self._update_idle()
             elif isinstance(event, h2.events.WindowUpdated):
                 await self._window_updated(event.stream_id)
             elif isinstance(event, h2.events.PriorityUpdated):
@@ -343,16 +412,21 @@ class H2Protocol:
                 if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
                     # Recheck bytes processed below the old WINDOW_UPDATE threshold.
                     # A reduced window can leave the sender with no credit to resume.
-                    for stream_id in self.connection.streams:
-                        self.connection.acknowledge_received_data(0, stream_id)
+                    for stream_id in self._stream_credit:
+                        credits.setdefault(stream_id, 0)
             elif isinstance(event, h2.events.ConnectionTerminated):
                 await self._close()
                 await self.send(Closed())
-            elif isinstance(event, h2.events.TrailersReceived):
-                if event.stream_id in self.streams:  # An early response may have closed the stream
-                    await self.streams[event.stream_id].handle(
-                        TrailerHeadersSend(stream_id=event.stream_id, headers=event.headers)
-                    )
+            elif isinstance(event, h2.events.TrailersReceived) and event.stream_id in self.streams:
+                self._queue_input(
+                    event.stream_id,
+                    TrailerHeadersSend(stream_id=event.stream_id, headers=event.headers),
+                )
+        if self.closed:
+            return
+        if self._connection_credit >= DEFAULT_STREAM_WINDOW // 2:
+            self.connection.increment_flow_control_window(self._connection_credit)
+            self._connection_credit = 0
         # Zero advertises that clients must wait for per-stream credit. Grant
         # it once headers are accepted and the initial SETTINGS is acknowledged.
         # Process the whole batch first to exclude ended or reset streams.
@@ -360,7 +434,86 @@ class H2Protocol:
             for stream_id in self._pending_windows:
                 self.connection.increment_flow_control_window(DEFAULT_STREAM_WINDOW, stream_id)
             self._pending_windows.clear()
+        for stream_id, credit in credits.items():
+            self._acknowledge_stream_data(stream_id, credit)
         await self._flush()
+
+    def _acknowledge_stream_data(self, stream_id: int, size: int) -> None:
+        if stream_id not in self._stream_credit:
+            return  # END_STREAM or reset can precede delivery to the app.
+        # The connection was credited on receipt. Return only delivered bytes
+        # to this stream, independently of the initial grant: early DATA may
+        # have used all of that grant before the SETTINGS ACK arrived.
+        credit = self._stream_credit[stream_id] + size
+        window = self.connection.local_settings.initial_window_size or DEFAULT_STREAM_WINDOW
+        # Batch small updates, but allow an exhausted sender to resume sooner.
+        try:
+            if credit >= max(1, window // 2) or (
+                credit > min(1024, window // 4)
+                and self.connection.remote_flow_control_window(stream_id) <= 0
+            ):
+                self.connection.increment_flow_control_window(credit, stream_id)
+                credit = 0
+        except (KeyError, h2.exceptions.NoSuchStreamError):
+            # A delivery task may resume before the reader handles a peer reset.
+            self._clear_stream_credit(stream_id)
+            return
+        self._stream_credit[stream_id] = credit
+
+    def _clear_stream_credit(self, stream_id: int) -> None:
+        self._pending_windows.discard(stream_id)
+        self._stream_credit.pop(stream_id, None)
+
+    async def _end_input(self, stream_id: int) -> None:
+        self._clear_stream_credit(stream_id)
+        if stream_id not in self.streams:
+            return  # An early response may have closed the stream.
+        end = EndBody(stream_id)
+        if stream_id in self._inputs or self.config.max_app_queue_size == 0:
+            self._queue_input(stream_id, end)
+        else:
+            # No body or trailers preceded this event. The first HTTP message
+            # always fits, and WebSocket EOF needs no queue slot.
+            await self.streams[stream_id].handle(end)
+
+    def _queue_input(self, stream_id: int, item: _StreamInput) -> None:
+        # Only the per-stream consumer may block on the ASGI queue. Withholding
+        # stream credit bounds pending bytes, even while the reader keeps running.
+        pending = self._inputs.get(stream_id)
+        if pending is None:
+            pending = self._inputs[stream_id] = deque()
+        if not pending:
+            pending.append(item)
+            self.task_group.spawn(self._deliver_input, stream_id, pending)
+        elif isinstance(item, bytes) and len(pending) >= self.config.max_app_queue_size:
+            # Pack tiny DATA frames so a window doesn't cost one object per byte.
+            last = pending[-1]
+            if (
+                len(pending) > 1
+                and isinstance(last, bytearray)
+                and len(last) + len(item) <= self.config.h2_max_inbound_frame_size
+            ):
+                last.extend(item)
+            else:
+                pending.append(bytearray(item))
+        else:
+            pending.append(item)
+
+    async def _deliver_input(self, stream_id: int, pending: deque[_StreamInput]) -> None:
+        # Keep the current item at the head across awaits so there is only
+        # one consumer, including when another batch arrives mid-delivery.
+        while pending and not self.closed:
+            item = pending[0]
+            stream = self.streams.get(stream_id)
+            if isinstance(item, (bytes, bytearray)):
+                if stream is not None:
+                    await stream.handle(Body(stream_id, bytes(item)))
+                if not self.closed:
+                    self._acknowledge_stream_data(stream_id, len(item))
+                    await self._flush()
+            elif stream is not None:
+                await stream.handle(item)
+            pending.popleft()
 
     async def _flush(self) -> None:
         data = self.connection.data_to_send()
@@ -408,7 +561,12 @@ class H2Protocol:
 
         if method == b"CONNECT" and (raw_path is None or protocol != b"websocket"):
             # Must be ordinary connect or non-websocket
-            self.connection.reset_stream(request.stream_id)
+            try:
+                self.connection.reset_stream(request.stream_id)
+            except h2.exceptions.StreamClosedError:
+                pass  # The peer also reset the stream in this batch.
+            await self._flush()
+            await self._update_idle()
             return
         elif method == b"CONNECT":
             self.streams[request.stream_id] = WSStream(
@@ -445,17 +603,30 @@ class H2Protocol:
         else:
             self.priority.block(request.stream_id)
 
-        await self.streams[request.stream_id].handle(
-            Request(
-                stream_id=request.stream_id,
-                headers=filter_pseudo_headers(request.headers),
-                http_version="2",
-                method=method.decode("latin-1"),
-                raw_path=raw_path,
-                state=self.connection_state,
-            )
+        # Count client requests (including h2c stream 1) before an eager app can
+        # finish. Server push streams have even IDs and don't consume this limit.
+        if request.stream_id % 2:
+            self.keep_alive_requests += 1
+            self._last_request_id = request.stream_id
+            # An eager app can finish a trailers-only response during handle().
+            # The peer's upload remains open independently of the app's lifetime.
+            if request.stream_ended is None:
+                self._stream_credit[request.stream_id] = 0
+                if self.config.h2_initial_window_size == 0:
+                    self._pending_windows.add(request.stream_id)
+        start = Request(
+            stream_id=request.stream_id,
+            headers=filter_pseudo_headers(request.headers),
+            http_version="2",
+            method=method.decode("latin-1"),
+            raw_path=raw_path,
+            state=self.connection_state,
         )
-        self.keep_alive_requests += 1
+        if self.config.max_app_queue_size == 0 and method == b"CONNECT":
+            # Trio's unbuffered channel can block even on websocket.connect.
+            self._queue_input(request.stream_id, start)
+        else:
+            await self.streams[request.stream_id].handle(start)
         await self.context.mark_request()
 
     async def _create_server_push(
@@ -479,11 +650,10 @@ class H2Protocol:
         else:
             event = h2.events.RequestReceived(stream_id=push_stream_id, headers=request_headers)
             await self._create_stream(event)
-            await self.streams[event.stream_id].handle(EndBody(stream_id=event.stream_id))
-            self.keep_alive_requests += 1
+            await self._end_input(event.stream_id)
 
     async def _close_stream(self, stream_id: int) -> None:
-        self._pending_windows.discard(stream_id)
+        self._inputs.pop(stream_id, None)
         if stream_id in self.streams:
             stream = self.streams.pop(stream_id)
             await stream.handle(StreamClosed(stream_id=stream_id))
@@ -494,8 +664,9 @@ class H2Protocol:
             return
         self.closed = True
         self._pending_windows.clear()
+        self._stream_credit.clear()
         if send_goaway:
-            self.connection.close_connection()
+            self.connection.close_connection(last_stream_id=self._last_request_id)
         for stream_id in list(self.stream_buffers):
             await self._close_buffer(stream_id)
         stream_ids = list(self.streams.keys())

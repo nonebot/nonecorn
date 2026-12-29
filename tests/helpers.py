@@ -1,14 +1,90 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from json import dumps, loads
 from socket import AF_INET
 from typing import cast
 
-from hypercorn.typing import ASGIReceiveCallable, ASGISendCallable, Scope, WWWScope
+from h2.connection import H2Connection
+from h2.events import ConnectionTerminated, SettingsAcknowledged, StreamEnded, StreamReset
+
+from hypercorn.typing import ASGIReceiveCallable, ASGISendCallable, Scope, WorkerContext, WWWScope
 
 SANITY_BODY = b"Hello Hypercorn"
+
+STREAM_REQUESTS = {
+    "sse": b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+    "ws": (
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    ),
+}
+
+
+async def streaming_framework(
+    scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable
+) -> None:
+    await receive()
+    if scope["type"] == "lifespan":
+        await send({"type": "lifespan.startup.complete"})
+        await receive()
+        await send({"type": "lifespan.shutdown.complete"})
+        return
+
+    # Fill the socket buffer when the peer stops reading.
+    chunk = b"data: " + b"x" * 65536 + b"\n\n"
+    if scope["type"] == "websocket":
+        await send({"type": "websocket.accept", "subprotocol": None, "headers": []})
+        for _ in range(128):
+            await send({"type": "websocket.send", "bytes": chunk, "text": None})
+    else:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        for _ in range(128):
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+
+
+async def assert_http2_idle_close(
+    mode: str,
+    context: WorkerContext,
+    send: Callable[[bytes], Awaitable[None]],
+    receive: Callable[[], Awaitable[bytes]],
+) -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    if mode == "connect":
+        client.send_headers(
+            1, [(":method", "CONNECT"), (":authority", "test:443")], end_stream=True
+        )
+    elif mode == "timeout":
+        client.send_headers(
+            1,
+            [(":method", "GET"), (":scheme", "https"), (":authority", "test"), (":path", "/")],
+            end_stream=True,
+        )
+    await send(client.data_to_send())
+    events = []
+    while data := await receive():
+        frames = client.receive_data(bytes(data))
+        events.extend(frames)
+        if mode == "shutdown" and any(isinstance(e, SettingsAcknowledged) for e in frames):
+            await context.terminated.set()
+
+    if mode == "connect":
+        assert any(isinstance(e, StreamReset) for e in events)
+    elif mode == "timeout":
+        assert any(isinstance(e, StreamEnded) for e in events)
+    assert sum(isinstance(e, ConnectionTerminated) for e in events) == 1
+    goaway = events[-1]
+    assert isinstance(goaway, ConnectionTerminated)
+    assert goaway.error_code == 0
+    assert goaway.last_stream_id == (1 if mode == "timeout" else 0)
 
 
 class MockSSLObject:
@@ -52,7 +128,8 @@ async def echo_framework(
     scope["query_string"] = scope["query_string"].decode()  # type: ignore
     scope["raw_path"] = scope["raw_path"].decode()  # type: ignore
     scope["headers"] = [
-        (name.decode(), value.decode()) for name, value in scope["headers"]  # type: ignore
+        (name.decode(), value.decode())
+        for name, value in scope["headers"]  # type: ignore
     ]
 
     body = bytearray()

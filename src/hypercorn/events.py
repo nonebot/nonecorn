@@ -24,7 +24,8 @@ class ZeroCopySend(Event):
 
 @dataclass(frozen=True)
 class Closed(Event):
-    pass
+    # A server-initiated close can still write a final protocol frame.
+    graceful: bool = False
 
 
 @dataclass(frozen=True)

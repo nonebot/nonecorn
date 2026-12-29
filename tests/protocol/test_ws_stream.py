@@ -337,7 +337,7 @@ async def test_invalid_frame_closes_once(stream: WSStream) -> None:
     await stream.handle(StreamClosed(1))
     await stream.app_send(None)
     assert stream.send.await_args_list == [
-        call(Data(1, b"\x88\x02\x03\xea")),
+        call(EndData(1, wait_for_flush=False, data=b"\x88\x02\x03\xea")),
         call(StreamClosed(1)),
     ]
     stream.app_put.assert_awaited_once()
@@ -356,7 +356,7 @@ async def test_disconnect_during_close_reply(stream: WSStream) -> None:
     await stream.app_send({"type": "websocket.accept"})
     stream.app_put = AsyncMock()
 
-    async def disconnect(event: Data) -> None:
+    async def disconnect(event: EndData) -> None:
         await stream.handle(StreamClosed(event.stream_id))
 
     stream.send = AsyncMock(side_effect=disconnect)
@@ -383,7 +383,7 @@ async def test_incoming_control_frames(stream: WSStream, automatic: bool) -> Non
     client = WSConnection(ConnectionType.CLIENT)
     await stream.handle(Data(1, client.send(Ping(payload=b"p")) + client.send(Pong(payload=b"q"))))
     if automatic:
-        stream.send.assert_awaited_once_with(Data(1, b"\x8a\x01p"))
+        stream.send.assert_awaited_once_with(Data(1, b"\x8a\x01p", automatic_pong=True))
         stream.app_put.assert_not_awaited()
     else:
         stream.send.assert_not_awaited()
@@ -550,8 +550,7 @@ async def test_fragmented_message_with_control_frames(stream: WSStream) -> None:
         call(Data(1, b"\x89\x01p")),
         call(Data(1, b"\x8a\x01q")),
         call(Data(1, b"\x80\x01b")),
-        call(Data(1, b"\x88\x02\x03\xe8")),
-        call(EndData(stream_id=1)),
+        call(EndData(1, data=b"\x88\x02\x03\xe8")),
         call(StreamClosed(stream_id=1)),
     ]
     stream.config.log.access.assert_awaited_once()
@@ -630,10 +629,68 @@ async def test_send_app_error_connected(stream: WSStream) -> None:
     stream.send.assert_called()  # type: ignore
     assert stream.send.call_args_list == [  # type: ignore
         call(Response(stream_id=1, headers=[], status_code=200)),
-        call(Data(stream_id=1, data=b"\x88\x02\x03\xf3")),
+        call(EndData(1, wait_for_flush=False, data=b"\x88\x02\x03\xf3")),
         call(StreamClosed(stream_id=1)),
     ]
     stream.config._log.access.assert_called()  # type: ignore
+
+
+@pytest.mark.asyncio
+async def test_peer_ends_stream_without_websocket_close(stream: WSStream) -> None:
+    await stream.handle(
+        Request(1, [(b"sec-websocket-version", b"13")], "2", "CONNECT", b"/", ConnectionState({}))
+    )
+    await stream.app_send({"type": "websocket.accept"})
+    stream.app_put = AsyncMock()
+    await stream.handle(EndBody(1))
+    stream.app_put.assert_awaited_once_with(
+        {"type": "websocket.disconnect", "code": 1006, "reason": None}
+    )
+    await stream.handle(StreamClosed(1))
+    await stream.app_send(None)
+    stream.app_put.assert_awaited_once()
+    assert stream.send.await_args_list.count(call(StreamClosed(1))) == 1
+    stream.config.log.access.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_server_close_receives_peer_reply(stream: WSStream) -> None:
+    await stream.handle(
+        Request(1, [(b"sec-websocket-version", b"13")], "2", "GET", b"/", ConnectionState({}))
+    )
+    await stream.app_send({"type": "websocket.accept"})
+    stream.app_put = AsyncMock()
+    await stream.app_send({"type": "websocket.close", "code": 1000, "reason": "finished"})
+    client = WSConnection(ConnectionType.CLIENT)
+    client.receive_data(stream.send.await_args_list[-1].args[0].data)
+    assert list(client.events()) == [CloseConnection(code=1000, reason="finished")]
+    await stream.handle(Data(1, client.send(CloseConnection(code=1001, reason="bye"))))
+    stream.app_put.assert_awaited_once_with(
+        {"type": "websocket.disconnect", "code": 1001, "reason": "bye"}
+    )
+    await stream.handle(StreamClosed(1))
+    await stream.app_send(None)
+    stream.app_put.assert_awaited_once()
+    assert stream.send.await_args_list.count(call(StreamClosed(1))) == 1
+    stream.config.log.access.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", [EndBody(1), StreamClosed(1)])
+async def test_server_close_without_reply(stream: WSStream, end: EndBody | StreamClosed) -> None:
+    await stream.handle(
+        Request(1, [(b"sec-websocket-version", b"13")], "2", "GET", b"/", ConnectionState({}))
+    )
+    await stream.app_send({"type": "websocket.accept"})
+    stream.app_put = AsyncMock()
+    await stream.app_send({"type": "websocket.close", "code": 1000, "reason": None})
+    await stream.handle(end)
+    await stream.handle(StreamClosed(1))
+    await stream.app_send(None)
+    stream.app_put.assert_awaited_once_with(
+        {"type": "websocket.disconnect", "code": 1006, "reason": None}
+    )
+    stream.config.log.access.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -655,8 +712,7 @@ async def test_send_connection(stream: WSStream) -> None:
     assert stream.send.call_args_list == [  # type: ignore
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Data(stream_id=1, data=b"\x81\x05hello")),
-        call(Data(stream_id=1, data=b"\x88\x02\x03\xe8")),
-        call(EndData(stream_id=1)),
+        call(EndData(1, data=b"\x88\x02\x03\xe8")),
     ]
 
 

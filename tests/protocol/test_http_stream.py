@@ -154,6 +154,22 @@ async def test_handle_closed(stream: HTTPStream) -> None:
 
 
 @pytest.mark.asyncio
+async def test_response_completed_during_spawn(stream: HTTPStream) -> None:
+    stream.app_put = None
+    put = AsyncMock()
+
+    async def spawn_app(*args: Any) -> AsyncMock:
+        await stream.app_send({"type": "http.response.start", "status": 200, "headers": []})
+        await stream.app_send({"type": "http.response.body", "body": b"", "more_body": False})
+        return put
+
+    stream.task_group.spawn_app.side_effect = spawn_app  # type: ignore
+    await stream.handle(Request(1, [], "1.1", "GET", b"/", ConnectionState({})))
+    await stream.handle(StreamClosed(1))
+    put.assert_awaited_once_with({"type": "http.disconnect"})
+
+
+@pytest.mark.asyncio
 async def test_send_response(stream: HTTPStream) -> None:
     await stream.handle(
         Request(
@@ -173,6 +189,7 @@ async def test_send_response(stream: HTTPStream) -> None:
         cast(HTTPResponseBodyEvent, {"type": "http.response.body", "body": b"Body"})
     )
     assert stream.app_state == AppState.CLOSED  # type: ignore
+    stream.app_put.assert_awaited_once_with({"type": "http.disconnect"})  # type: ignore
     stream.send.assert_called()
     assert stream.send.call_args_list == [
         call(Response(stream_id=1, headers=[], status_code=200)),
@@ -180,6 +197,10 @@ async def test_send_response(stream: HTTPStream) -> None:
         call(EndBody(stream_id=1)),
     ]
     stream.config._log.access.assert_called()
+    await stream.handle(StreamClosed(1))
+    await stream.app_send(None)
+    stream.app_put.assert_awaited_once()  # type: ignore
+    stream.config.log.access.assert_awaited_once()  # type: ignore
 
 
 @pytest.mark.asyncio
@@ -379,7 +400,9 @@ async def test_split_trailers(stream: HTTPStream, version: str) -> None:
         {"type": "http.response.trailers", "headers": first, "more_trailers": True}
     )
     stream.send.assert_awaited_once_with(Response(1, [], 200))
+    stream.app_put.assert_not_awaited()  # type: ignore
     await stream.app_send({"type": "http.response.trailers", "headers": last})
+    stream.app_put.assert_awaited_once_with({"type": "http.disconnect"})  # type: ignore
     assert call(StreamClosed(1)) not in stream.send.await_args_list
     await stream.app_send(None)
     await stream.app_send(None)
@@ -402,7 +425,9 @@ async def test_split_trailers_only(stream: HTTPStream, version: str) -> None:
         {"type": "http.response.trailers", "headers": first, "more_trailers": True}
     )
     stream.send.assert_not_awaited()
+    stream.app_put.assert_not_awaited()  # type: ignore
     await stream.app_send({"type": "http.response.trailers", "headers": last})
+    stream.app_put.assert_awaited_once_with({"type": "http.disconnect"})  # type: ignore
     assert call(StreamClosed(1)) not in stream.send.await_args_list
     await stream.app_send(None)
     await stream.app_send(None)

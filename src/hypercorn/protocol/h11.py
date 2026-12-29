@@ -27,8 +27,6 @@ from ..events import Closed, Event, RawData, Updated, ZeroCopySend
 from ..typing import AppWrapper, ConnectionState, H11SendableEvent, TaskGroup, WorkerContext
 from ..utils import split_list_header
 
-STREAM_ID = 1
-
 
 class SendfileData:
     def __init__(self, file, offset, count):
@@ -70,7 +68,8 @@ class H11WSConnection:
     their_state = h11.MUST_CLOSE
     trailing_data = (b"", False)
 
-    def __init__(self, h11_connection: h11.Connection) -> None:
+    def __init__(self, h11_connection: h11.Connection, stream_id: int) -> None:
+        self.stream_id = stream_id
         self.buffer = bytearray(h11_connection.trailing_data[0])
         self.h11_connection = h11_connection
 
@@ -79,7 +78,7 @@ class H11WSConnection:
 
     def next_event(self) -> Data | type[h11.NEED_DATA]:
         if self.buffer:
-            event = Data(stream_id=STREAM_ID, data=bytes(self.buffer))
+            event = Data(stream_id=self.stream_id, data=bytes(self.buffer))
             self.buffer = bytearray()
             return event
         else:
@@ -123,6 +122,8 @@ class H11Protocol:
         self.ssl = ssl
         self.tls = tls
         self.stream: HTTPStream | WSStream | None = None
+        self.stream_id = 1
+        self._closed = False
         self.task_group = task_group
         self.connection_state = connection_state
 
@@ -137,10 +138,14 @@ class H11Protocol:
                 self.connection.receive_data(event.data)
                 await self._handle_events()
             case Closed():
-                if self.stream is not None:
-                    await self._close_stream()
+                self._closed = True
+                await self.can_read.set()
+                await self._close_stream()
 
     async def stream_send(self, event: StreamEvent) -> None:
+        # A previous app can finish its background work after the next request starts.
+        if event.stream_id != self.stream_id:
+            return
         match event:
             case Body():
                 await self._send_h11_event(h11.Data(data=event.data))
@@ -166,8 +171,11 @@ class H11Protocol:
                             await self.send(RawData(data=data))
             case EndBody() | TrailerHeadersSend():
                 await self._send_h11_event(h11.EndOfMessage(headers=event.headers))
+                if event.stream_id == self.stream_id:
+                    await self._maybe_recycle()
             case EndData():
-                pass
+                if event.data:
+                    await self.send(RawData(data=event.data))
             case InformationalResponse():
                 pass  # Ignore for HTTP/1
             case Response():
@@ -195,7 +203,7 @@ class H11Protocol:
                 await self._maybe_recycle()
 
     async def _handle_events(self) -> None:
-        while True:
+        while not self._closed:
             if self.connection.they_are_waiting_for_100_continue:
                 await self._send_h11_event(
                     h11.InformationalResponse(
@@ -209,7 +217,7 @@ class H11Protocol:
                 if self.connection.our_state in {h11.IDLE, h11.SEND_RESPONSE}:
                     await self._send_error_response(error.error_status_hint)
                 await self._close_stream()
-                await self.send(Closed())
+                await self._close_connection()
                 break
             else:
                 if isinstance(event, h11.Request):
@@ -225,13 +233,13 @@ class H11Protocol:
                 elif isinstance(event, h11.EndOfMessage):
                     if self.stream is not None:
                         await self.stream.handle(
-                            EndBody(stream_id=STREAM_ID, headers=list(event.headers))
+                            EndBody(stream_id=self.stream_id, headers=list(event.headers))
                         )
                     await self._maybe_recycle()
                 elif self.stream is None:
                     continue
                 elif isinstance(event, h11.Data):
-                    await self.stream.handle(Body(stream_id=STREAM_ID, data=event.data))
+                    await self.stream.handle(Body(stream_id=self.stream_id, data=event.data))
                 elif isinstance(event, Data):
                     # WebSocket pass through
                     await self.stream.handle(event)
@@ -260,10 +268,10 @@ class H11Protocol:
                 self.client,
                 self.server,
                 self.stream_send,
-                STREAM_ID,
+                self.stream_id,
                 self.tls,
             )
-            self.connection = H11WSConnection(cast(h11.Connection, self.connection))
+            self.connection = H11WSConnection(cast(h11.Connection, self.connection), self.stream_id)
         else:
             self.stream = HTTPStream(
                 self.app,
@@ -274,7 +282,7 @@ class H11Protocol:
                 self.client,
                 self.server,
                 self.stream_send,
-                STREAM_ID,
+                self.stream_id,
                 self.tls,
             )
 
@@ -285,7 +293,7 @@ class H11Protocol:
 
         await self.stream.handle(
             Request(
-                stream_id=STREAM_ID,
+                stream_id=self.stream_id,
                 headers=headers,
                 http_version=request.http_version.decode(),
                 method=request.method.decode("ascii").upper(),
@@ -320,32 +328,39 @@ class H11Protocol:
         await self._send_h11_event(h11.EndOfMessage())
 
     async def _maybe_recycle(self) -> None:
-        if self.context.terminated.is_set():
+        if self._closed:
+            return
+        # EOF delimits HTTP/1.0 responses without Content-Length. A client may
+        # stop uploading as soon as it sees a rejection, so don't wait for its EOF.
+        if self.connection.our_state is h11.MUST_CLOSE:
+            await self._close_connection()
+        elif self.context.terminated.is_set():
             # EndOfMessage may be the end of an upload with a response still pending.
             if self.stream is None:
-                await self.can_read.set()
-                await self.send(Closed())
+                await self._close_connection()
         elif self.connection.our_state is h11.DONE and self.connection.their_state is h11.DONE:
             try:
                 self.connection.start_next_cycle()
             except h11.LocalProtocolError:
-                await self.send(Closed())
+                await self._close_connection()
             else:
-                self.response = None
-                self.scope = None
+                self.stream = None
+                self.stream_id += 1
                 await self.can_read.set()
                 await self.send(Updated(idle=True))
-        elif (
-            self.connection.our_state is h11.MUST_CLOSE
-            and self.connection.their_state is h11.MUST_CLOSE
-        ):
-            await self.can_read.set()
-            await self.send(Closed())
+
+    async def _close_connection(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self.can_read.set()
+        await self.send(Closed())
 
     async def _close_stream(self) -> None:
         if self.stream is not None:
-            await self.stream.handle(StreamClosed(stream_id=STREAM_ID))
+            stream = self.stream
             self.stream = None
+            await stream.handle(StreamClosed(stream_id=self.stream_id))
 
     async def _check_protocol(self, event: h11.Request) -> bool:
         mode = "off" if self.ssl else self.config.http2_cleartext_mode(self.client)
@@ -356,7 +371,7 @@ class H11Protocol:
             )
         if preface or mode == "prior-knowledge":
             await self._send_error_response(400)
-            await self.send(Closed())
+            await self._close_connection()
             return False
         if mode not in {"both", "upgrade"}:
             return True

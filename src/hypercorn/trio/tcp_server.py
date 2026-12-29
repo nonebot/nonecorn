@@ -102,9 +102,12 @@ class TCPServer:
             case RawData():
                 try:
                     async with self.send_lock:
-                        with trio.CancelScope() as cancel_scope:
-                            cancel_scope.shield = True
+                        try:
                             await self.stream.send_all(event.data)
+                        except trio.Cancelled:
+                            # A cancelled write may have sent only part of a frame.
+                            await trio.aclose_forcefully(self.stream)
+                            raise
                 except (trio.BrokenResourceError, trio.ClosedResourceError):
                     await self.protocol.handle(Closed())
             case Updated():
@@ -149,9 +152,11 @@ class TCPServer:
         with trio.move_on_after(self.config.keep_alive_timeout):
             await self.context.terminated.wait()
 
-        with trio.CancelScope(shield=True):
-            await self._initiate_server_close()
+        await self._initiate_server_close()
 
     async def _initiate_server_close(self) -> None:
-        await self.protocol.handle(Closed())
-        await self.stream.aclose()
+        try:
+            await self.protocol.handle(Closed(graceful=True))
+        finally:
+            with trio.CancelScope(shield=True):
+                await self.stream.aclose()

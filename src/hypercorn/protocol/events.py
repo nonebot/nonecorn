@@ -47,11 +47,13 @@ class EndBody(Event):
 class Data(Event):
     data: bytes
     flush: bool = False
+    automatic_pong: bool = False
 
 
 @dataclass(frozen=True)
 class EndData(Event):
-    pass
+    wait_for_flush: bool = True
+    data: bytes = b""
 
 
 @dataclass(frozen=True)
