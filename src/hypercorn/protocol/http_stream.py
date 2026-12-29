@@ -106,9 +106,10 @@ class HTTPStream:
                 pass  # Ignore as app has finished
             case EndBody(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
                 assert self.app_put is not None
-                await self.app_put({"type": "http.request", "body": b"", "more_body": False})
+                # h11 includes trailers in EndBody. Deliver them before the final request event.
                 if event.headers:
                     await self.app_put({"type": "http.request.trailers", "headers": event.headers})
+                await self.app_put({"type": "http.request", "body": b"", "more_body": False})
             case TrailerHeadersSend(), AppState.REQUEST | AppState.RESPONSE | AppState.TRAILERS:
                 assert self.app_put is not None
                 await self.app_put({"type": "http.request.trailers", "headers": event.headers})
@@ -134,6 +135,8 @@ class HTTPStream:
                     "extensions": {},
                 }
 
+                if event.http_version in {"1.1", "2", "3"}:
+                    self.scope["extensions"]["http.request.trailers"] = {}
                 self.scope["extensions"]["http.response.trailers"] = {}
                 self.scope["extensions"]["http.response.pathsend"] = {}
                 if event.http_version in PUSH_VERSIONS:

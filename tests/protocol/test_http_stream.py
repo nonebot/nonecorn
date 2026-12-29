@@ -58,6 +58,8 @@ async def test_handle_request_http_1(stream: HTTPStream, http_version: str) -> N
     stream.task_group.spawn_app.assert_called()  # type: ignore
     scope = stream.task_group.spawn_app.call_args[0][2]  # type: ignore
     extensions = {"http.response.trailers": {}, "http.response.pathsend": {}}
+    if http_version == "1.1":
+        extensions["http.request.trailers"] = {}
     if stream.context.can_sendfile(False):
         extensions["http.response.zerocopysend"] = {}
     assert scope == {
@@ -106,6 +108,7 @@ async def test_handle_request_http_2(stream: HTTPStream) -> None:
         "client": None,
         "server": None,
         "extensions": {
+            "http.request.trailers": {},
             "http.response.trailers": {},
             "http.response.pathsend": {},
             "http.response.early_hint": {},
@@ -133,6 +136,27 @@ async def test_handle_end_body(stream: HTTPStream) -> None:
     stream.app_put.assert_called()
     assert stream.app_put.call_args_list == [
         call({"type": "http.request", "body": b"", "more_body": False})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_version", ["1.1", "2", "3"])
+async def test_request_trailers_before_end_body(stream: HTTPStream, http_version: str) -> None:
+    await stream.handle(Request(1, [], http_version, "POST", b"/", ConnectionState({})))
+    assert stream.scope["extensions"]["http.request.trailers"] == {}
+    put = AsyncMock()
+    stream.app_put = put
+    headers = [(b"x-check", b"ok")]
+    await stream.handle(Body(1, b"data"))
+    if http_version == "1.1":
+        await stream.handle(EndBody(1, headers))
+    else:
+        await stream.handle(TrailerHeadersSend(1, headers))
+        await stream.handle(EndBody(1))
+    assert put.await_args_list == [
+        call({"type": "http.request", "body": b"data", "more_body": True}),
+        call({"type": "http.request.trailers", "headers": headers}),
+        call({"type": "http.request", "body": b"", "more_body": False}),
     ]
 
 
