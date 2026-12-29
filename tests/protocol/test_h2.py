@@ -10,6 +10,7 @@ from h2.errors import ErrorCodes
 from h2.events import (
     ConnectionTerminated,
     DataReceived,
+    RemoteSettingsChanged,
     ResponseReceived,
     StreamEnded,
     StreamReset,
@@ -379,8 +380,10 @@ async def test_protocol_handle_ordinary_connect(active: bool) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit, upgrade", [(0, False), (1, False), (2, False), (1, True)])
-async def test_protocol_keep_alive_max_requests(limit: int, upgrade: bool) -> None:
+@pytest.mark.parametrize(
+    "limit, mode", [(0, "h2"), (1, "h2"), (2, "h2"), (1, "upgrade"), (1, "before_ack")]
+)
+async def test_protocol_keep_alive_max_requests(limit: int, mode: str) -> None:
     client = H2Connection()
     headers = [
         (":method", "GET"),
@@ -413,19 +416,29 @@ async def test_protocol_keep_alive_max_requests(limit: int, upgrade: bool) -> No
     )
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
         tasks.spawn.side_effect = lambda func: group.create_task(func())
-        if upgrade:
+        if mode == "upgrade":
             await protocol.initiate(
                 [(k.encode(), v.encode()) for k, v in headers], client.initiate_upgrade_connection()
             )
+        elif mode == "before_ack":
+            client.initiate_connection()
+            client.send_headers(1, headers, end_stream=True)
+            early_request = client.data_to_send()
+            await protocol.initiate()
+            await protocol.handle(RawData(early_request))
+            assert client.remote_settings.max_concurrent_streams > 0
         else:
             client.initiate_connection()
             await protocol.initiate()
             for stream_id in accepted:
                 client.send_headers(stream_id, headers, end_stream=True)
-        await protocol.handle(RawData(client.data_to_send()))
-        assert not any(isinstance(e, ConnectionTerminated) for e in events)
-        # A later request must be safe to retry and must never run the app.
+        initial_data = client.data_to_send()
+        # This request was already on the wire when the server announced the limit.
         client.send_headers(5, headers, end_stream=True)
+        await protocol.handle(RawData(initial_data))
+        assert client.remote_settings.max_concurrent_streams == 0
+        assert not any(isinstance(e, ConnectionTerminated) for e in events)
+        # Refuse the extra request before processing the ACK of the new limit.
         await protocol.handle(RawData(client.data_to_send()))
         assert tasks.spawn_app.await_count == len(accepted)
         assert [(e.stream_id, e.error_code) for e in events if isinstance(e, StreamReset)] == [
@@ -438,6 +451,13 @@ async def test_protocol_keep_alive_max_requests(limit: int, upgrade: bool) -> No
             await stream.app_send({"type": "http.response.body", "body": b"ok", "more_body": False})
             await stream.app_send(None)
         await closed.wait()
+    setting = SettingCodes.MAX_CONCURRENT_STREAMS
+    limits = [
+        e.changed_settings[setting].new_value
+        for e in events
+        if isinstance(e, RemoteSettingsChanged) and setting in e.changed_settings
+    ]
+    assert limits.count(0) == 1
     assert [e.stream_id for e in events if isinstance(e, StreamEnded)] == accepted[::-1]
     assert b"".join(e.data for e in events if isinstance(e, DataReceived)) == b"ok" * len(accepted)
     assert isinstance(events[-1], ConnectionTerminated)
@@ -1019,3 +1039,166 @@ async def test_protocol_early_response() -> None:
         await protocol.handle(RawData(data=client.data_to_send()))
         protocol.send.assert_awaited()  # type: ignore
         send_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_protocol_stream_reset_wakes_pending_send_with_zero_window() -> None:
+    async with asyncio.TaskGroup() as task_group:
+        protocol = H2Protocol(
+            Mock(),
+            Config(),
+            WorkerContext(None),
+            AsyncMock(),
+            ConnectionState({}),
+            False,
+            None,
+            None,
+            AsyncMock(),
+        )
+        send_task = task_group.create_task(protocol.send_task())
+        client = H2Connection()
+        client.initiate_connection()
+        client.update_settings({2: 0, 4: 0})  # disable push, INITIAL_WINDOW_SIZE=0
+        stream_id = client.get_next_available_stream_id()
+        client.send_headers(
+            stream_id,
+            [
+                (":method", "GET"),
+                (":path", "/"),
+                (":authority", "hypercorn"),
+                (":scheme", "https"),
+            ],
+            end_stream=True,
+        )
+        await protocol.handle(RawData(data=client.data_to_send()))
+        await protocol.stream_send(Response(stream_id=stream_id, status_code=200, headers=[]))
+
+        push_task = asyncio.create_task(
+            protocol.stream_send(Body(stream_id=stream_id, data=b"a" * (BUFFER_HIGH_WATER + 1)))
+        )
+        await asyncio.sleep(0)
+        assert not push_task.done()
+        assert stream_id in protocol.stream_buffers
+
+        client.reset_stream(stream_id, 8)
+        await protocol.handle(RawData(data=client.data_to_send()))
+        await asyncio.wait_for(push_task, timeout=1)
+        assert stream_id not in protocol.stream_buffers
+        send_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_wakes_pending_send_and_frees_buffer() -> None:
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        AsyncMock(),
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        AsyncMock(),
+    )
+    client = H2Connection()
+    client.initiate_connection()
+    stream_id = client.get_next_available_stream_id()
+    client.send_headers(
+        stream_id,
+        [
+            (":method", "GET"),
+            (":path", "/"),
+            (":authority", "hypercorn"),
+            (":scheme", "https"),
+        ],
+        end_stream=True,
+    )
+    await protocol.handle(RawData(data=client.data_to_send()))
+    await protocol.stream_send(Response(stream_id=stream_id, status_code=200, headers=[]))
+    await protocol.stream_send(Body(stream_id=stream_id, data=b"a" * 1024))
+    drain_task = asyncio.create_task(protocol.stream_send(EndBody(stream_id=stream_id)))
+    await asyncio.sleep(0)
+    assert not drain_task.done()
+
+    await protocol.handle(Closed())
+    await asyncio.wait_for(drain_task, timeout=1)
+    assert stream_id not in protocol.stream_buffers
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_frees_buffer_after_stream_already_popped() -> None:
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        AsyncMock(),
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        AsyncMock(),
+    )
+    client = H2Connection()
+    client.initiate_connection()
+    stream_id = client.get_next_available_stream_id()
+    client.send_headers(
+        stream_id,
+        [
+            (":method", "GET"),
+            (":path", "/"),
+            (":authority", "hypercorn"),
+            (":scheme", "https"),
+        ],
+        end_stream=True,
+    )
+    await protocol.handle(RawData(data=client.data_to_send()))
+    await protocol.stream_send(Response(stream_id=stream_id, status_code=200, headers=[]))
+    await protocol.stream_send(Body(stream_id=stream_id, data=b"a" * 1024))
+    drain_task = asyncio.create_task(protocol.stream_send(EndBody(stream_id=stream_id)))
+    await asyncio.sleep(0)
+    await protocol._close_stream(stream_id)
+    assert stream_id not in protocol.streams
+    assert stream_id in protocol.stream_buffers
+
+    await protocol.handle(Closed())
+    await asyncio.wait_for(drain_task, timeout=1)
+    assert stream_id not in protocol.stream_buffers
+
+
+@pytest.mark.asyncio
+async def test_protocol_stream_reset_wakes_pending_drain() -> None:
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        AsyncMock(),
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        AsyncMock(),
+    )
+    client = H2Connection()
+    client.initiate_connection()
+    stream_id = client.get_next_available_stream_id()
+    client.send_headers(
+        stream_id,
+        [
+            (":method", "GET"),
+            (":path", "/"),
+            (":authority", "hypercorn"),
+            (":scheme", "https"),
+        ],
+        end_stream=True,
+    )
+    await protocol.handle(RawData(data=client.data_to_send()))
+    await protocol.stream_send(Response(stream_id=stream_id, status_code=200, headers=[]))
+    await protocol.stream_send(Body(stream_id=stream_id, data=b"a" * 1024))
+    drain_task = asyncio.create_task(protocol.stream_send(EndBody(stream_id=stream_id)))
+    await asyncio.sleep(0)
+    assert not drain_task.done()
+
+    client.reset_stream(stream_id, 8)
+    await protocol.handle(RawData(data=client.data_to_send()))
+    await asyncio.wait_for(drain_task, timeout=1)
+    assert stream_id not in protocol.stream_buffers

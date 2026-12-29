@@ -167,6 +167,8 @@ class H2Protocol:
 
         self.keep_alive_requests = 0
         self._last_request_id = 0
+        self._initial_settings_acked = False
+        self._limit_announced = False
         self.send = send
         self.server = server
         self.ssl = ssl
@@ -187,11 +189,13 @@ class H2Protocol:
         return not self.streams and not self.stream_buffers
 
     @property
-    def _draining(self) -> bool:
+    def _request_limit_reached(self) -> bool:
         # A zero limit disables reuse, but still allows the first request.
-        return self.context.terminated.is_set() or self.keep_alive_requests >= max(
-            1, self.config.keep_alive_max_requests
-        )
+        return self.keep_alive_requests >= max(1, self.config.keep_alive_max_requests)
+
+    @property
+    def _draining(self) -> bool:
+        return self.context.terminated.is_set() or self._request_limit_reached
 
     async def _update_idle(self) -> None:
         if self.closed:
@@ -276,8 +280,11 @@ class H2Protocol:
 
     async def _close_buffer(self, stream_id: int) -> None:
         buffer = self.stream_buffers.pop(stream_id, None)
-        if buffer is not None:
+        try:
             self.priority.remove_stream(stream_id)
+        except priority.MissingStreamError:
+            pass
+        if buffer is not None:
             await buffer.close()
 
     async def handle(self, event: Event) -> None:
@@ -294,8 +301,8 @@ class H2Protocol:
                 except h2.exceptions.ProtocolError:
                     # h2 may have queued an error GOAWAY. Do not send another on a closed socket.
                     await self._flush()
-                    await self.send(Closed())
                     await self._close(send_goaway=False)
+                    await self.send(Closed())
                 else:
                     await self._handle_events(events)
 
@@ -409,6 +416,7 @@ class H2Protocol:
                 if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
                     await self._window_updated(None)
             elif isinstance(event, h2.events.SettingsAcknowledged):
+                self._initial_settings_acked = True
                 if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
                     # Recheck bytes processed below the old WINDOW_UPDATE threshold.
                     # A reduced window can leave the sender with no credit to resume.
@@ -424,6 +432,15 @@ class H2Protocol:
                 )
         if self.closed:
             return
+        # Wait for the initial SETTINGS ACK so h2 cannot apply the zero limit
+        # to requests sent before the peer received our second SETTINGS frame.
+        if (
+            self._initial_settings_acked
+            and self._request_limit_reached
+            and not self._limit_announced
+        ):
+            self.connection.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 0})
+            self._limit_announced = True
         if self._connection_credit >= DEFAULT_STREAM_WINDOW // 2:
             self.connection.increment_flow_control_window(self._connection_credit)
             self._connection_credit = 0
