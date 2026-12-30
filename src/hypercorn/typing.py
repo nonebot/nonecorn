@@ -337,6 +337,10 @@ class Event(Protocol):
     async def wait(self) -> None:
         pass
 
+    async def wait_for(self, timeout: float) -> bool:
+        """Return whether the event was set before the timeout."""
+        pass
+
     def is_set(self) -> bool:
         pass
 

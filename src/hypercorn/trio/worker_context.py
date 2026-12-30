@@ -49,6 +49,11 @@ class EventWrapper:
     async def wait(self) -> None:
         await self._event.wait()
 
+    async def wait_for(self, timeout: float) -> bool:
+        with trio.move_on_after(timeout) as scope:
+            await self._event.wait()
+        return not scope.cancelled_caught
+
     async def set(self) -> None:
         self._event.set()
 

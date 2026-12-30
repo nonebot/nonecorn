@@ -76,4 +76,4 @@ class InformationalResponse(Event):
 
 @dataclass(frozen=True)
 class StreamClosed(Event):
-    pass
+    abort: bool = False

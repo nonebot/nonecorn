@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from aioquic.h3 import events as h3_events
-from aioquic.h3.connection import H3Connection
+from aioquic.h3.connection import ErrorCode, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.h3.exceptions import NoAvailablePushIDError
 from aioquic.quic.connection import QuicConnection
@@ -49,6 +49,7 @@ class H3Protocol:
         self.client = client
         self.config = config
         self.context = context
+        self.quic = quic
         self.connection = H3Connection(quic)
         self.send = send
         self.server = server
@@ -107,7 +108,7 @@ class H3Protocol:
             case StreamClosed():
                 if event.stream_id not in self.streams:
                     return
-                await self._close_stream(event.stream_id)
+                await self._close_stream(event.stream_id, abort=event.abort)
                 if not self.streams and self.context.terminated.is_set():
                     send_goaway = getattr(self.connection, "send_goaway", None)
                     if send_goaway is not None:
@@ -212,11 +213,14 @@ class H3Protocol:
             await self._close_stream(stream_id)
         await self.send()
 
-    async def _close_stream(self, stream_id: int) -> None:
+    async def _close_stream(self, stream_id: int, *, abort: bool = False) -> None:
         stream = self.streams.pop(stream_id, None)
         if stream is not None:
             # aioquic 1.9+ can terminate the remaining direction of a request.
             terminate = getattr(self.connection, "terminate_request", None)
             if terminate is not None:
                 terminate(stream_id)
+            elif abort:
+                # Older aioquic has already queued our FIN with the Close frame.
+                self.quic.stop_stream(stream_id, ErrorCode.H3_REQUEST_CANCELLED)
             await stream.handle(StreamClosed(stream_id=stream_id))

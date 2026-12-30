@@ -167,6 +167,12 @@ verify_flags                         N/A                           SSL context v
 verify_mode                          ``--verify-mode``             SSL verify mode for peer's certificate,
                                                                    see ssl.VerifyMode enum for possible
                                                                    values.
+websocket_close_timeout              ``--websocket-close-timeout`` Seconds to wait for the peer's reply after      5s
+                                                                   the application initiates a WebSocket close.
+                                                                   Zero skips the wait. On timeout the server
+                                                                   reports code 1006 and closes the WebSocket
+                                                                   stream. The graceful shutdown deadline
+                                                                   still applies.
 websocket_enable_per_message_deflate N/A                           Control if the PerMessage extension can be      True
                                                                    used.
 websocket_max_message_size           N/A                           Maximum size of a WebSocket frame.              16MiB

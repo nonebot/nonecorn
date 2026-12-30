@@ -215,6 +215,7 @@ class WSStream:
         self.buffer = WebsocketBuffer(config.websocket_max_message_size)
         self.client = client
         self.closed = False
+        self._finished = context.event_class()
         self._stream_closed_sent = False
         self._pending_disconnect: WebsocketDisconnectEvent | None = None
         self._peer_ended = False
@@ -341,6 +342,8 @@ class WSStream:
             case {"type": "websocket.close"}, AppState.CONNECTED, False:
                 message = cast(WebsocketCloseEvent, message)
                 self.app_state = AppState.CLOSING
+                # Include time spent waiting for HTTP/2 flow-control credit.
+                self.task_group.spawn(self._wait_for_close)
                 await self._send_wsproto_event(
                     CloseConnection(
                         code=int(message.get("code", CloseReason.NORMAL_CLOSURE)),
@@ -405,10 +408,14 @@ class WSStream:
                 self.app_state = AppState.CLOSED
                 await self._send_wsproto_event(CloseConnection(code=CloseReason.INTERNAL_ERROR))
                 await self._close_stream()
+            case None, AppState.CLOSING, False:
+                # The peer's reply or the timeout finishes the handshake even
+                # when the application returns immediately after sending Close.
+                return
             case None, _, _:
                 self.app_state = AppState.CLOSED
                 await self._close_stream()
-            case _, _, True:
+            case (_, AppState.CLOSING, _) | (_, _, True):
                 raise ClientDisconnectedError()
             case _, _, _:
                 original_state = self.app_state
@@ -487,7 +494,13 @@ class WSStream:
         if not message.get("more_body", False) and not self.trailers_expected:
             await self._send_closed(EndBody(stream_id=self.stream_id))
 
-    async def _handle_eof(self) -> None:
+    async def _wait_for_close(self) -> None:
+        if await self._finished.wait_for(self.config.websocket_close_timeout):
+            return
+        if self.app_state == AppState.CLOSING:
+            await self._handle_eof(abort=True)
+
+    async def _handle_eof(self, *, abort: bool = False) -> None:
         # The peer ended its stream without a WebSocket close frame. A local
         # close already ended our sending direction when we entered CLOSING.
         send_eof = self.app_state == AppState.CONNECTED
@@ -495,9 +508,10 @@ class WSStream:
         if send_eof:
             await self.send(EndData(stream_id=self.stream_id, wait_for_flush=False))
         await self._notify_disconnect(CloseReason.ABNORMAL_CLOSURE.value, None)
-        await self._close_stream()
+        await self._close_stream(abort=abort)
 
     async def _notify_disconnect(self, code: int, reason: str | None) -> None:
+        await self._finished.set()
         message: WebsocketDisconnectEvent = {
             "type": "websocket.disconnect",
             "code": code,
@@ -509,11 +523,12 @@ class WSStream:
         else:
             await self.app_put(message)
 
-    async def _close_stream(self) -> None:
+    async def _close_stream(self, *, abort: bool = False) -> None:
         if self.closed or self._stream_closed_sent:
             return
         self._stream_closed_sent = True
-        await self.send(StreamClosed(stream_id=self.stream_id))
+        await self._finished.set()
+        await self.send(StreamClosed(stream_id=self.stream_id, abort=abort))
 
     async def _send_error_response(self, status_code: int) -> None:
         self.response = {
@@ -585,4 +600,5 @@ class WSStream:
             and not self._stream_closed_sent
         ):
             await self._send_wsproto_event(Ping())
-            await self.context.sleep(self.config.websocket_ping_interval)
+            if await self._finished.wait_for(self.config.websocket_ping_interval):
+                return

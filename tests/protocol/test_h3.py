@@ -3,6 +3,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, call, Mock, patch
 
 import pytest
+from aioquic.h3.connection import ErrorCode
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.events import QuicEvent, StopSendingReceived
 
@@ -128,6 +129,30 @@ async def test_stop_and_shutdown(h3: tuple[H3Protocol, Mock]) -> None:
     if hasattr(connection, "send_goaway"):
         connection.send_goaway.assert_called_once_with()
     assert not protocol.streams
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_websocket_timeout_stops_only_its_request(
+    h3: tuple[H3Protocol, Mock], legacy: bool
+) -> None:
+    protocol, connection = h3
+    quic = Mock()
+    protocol.quic = quic
+    if legacy:
+        del connection.terminate_request
+    else:
+        connection.terminate_request = Mock()
+    stream, other = AsyncMock(), AsyncMock()
+    protocol.streams.update({0: stream, 4: other})
+    await protocol.stream_send(StreamClosed(0, abort=True))
+    assert protocol.streams == {4: other}
+    stream.handle.assert_awaited_once_with(StreamClosed(0))
+    if legacy:
+        quic.stop_stream.assert_called_once_with(0, ErrorCode.H3_REQUEST_CANCELLED)
+    else:
+        connection.terminate_request.assert_called_once_with(0)
+        quic.stop_stream.assert_not_called()
 
 
 @pytest.mark.asyncio

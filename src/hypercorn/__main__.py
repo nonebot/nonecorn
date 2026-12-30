@@ -5,7 +5,7 @@ import ssl
 import sys
 import warnings
 
-from .config import Config
+from .config import Config, validate_websocket_close_timeout
 from .run import run
 
 sentinel = object()
@@ -207,6 +207,12 @@ def main(sys_args: list[str] | None = None) -> int:
         default=sentinel,
     )
     parser.add_argument(
+        "--websocket-close-timeout",
+        help="Seconds to wait for a WebSocket close reply (default 5, 0 closes immediately).",
+        default=sentinel,
+        type=validate_websocket_close_timeout,
+    )
+    parser.add_argument(
         "--websocket-ping-interval",
         help="""If set this is the time in seconds between pings sent to the client.
         This can be used to keep the websocket connection alive.""",
@@ -295,6 +301,8 @@ def main(sys_args: list[str] | None = None) -> int:
         config.worker_class = args.worker_class
     if args.verify_mode is not sentinel:
         config.verify_mode = args.verify_mode
+    if args.websocket_close_timeout is not sentinel:
+        config.websocket_close_timeout = args.websocket_close_timeout
     if args.websocket_ping_interval is not sentinel:
         config.websocket_ping_interval = args.websocket_ping_interval
     if args.workers is not sentinel:

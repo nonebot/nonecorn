@@ -566,6 +566,71 @@ async def test_shutdown_flushes_websocket_close_before_goaway(window: int) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("window", [0, 65535])
+async def test_websocket_close_timeout_resets_only_that_stream(window: int) -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    client.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: window})
+    headers = [(":authority", "test"), (":scheme", "https"), (":path", "/")]
+    client.send_headers(
+        1,
+        [
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            *headers,
+            ("sec-websocket-version", "13"),
+        ],
+    )
+    reset, disconnected, get_ok = (asyncio.Event() for _ in range(3))
+    received = []
+
+    async def app(scope: Scope, receive: Callable, send: Callable) -> None:
+        await receive()
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": 1000})
+        received.append(await receive())
+        disconnected.set()
+
+    async def send(event: Event) -> None:
+        if isinstance(event, RawData):
+            for frame in client.receive_data(event.data):
+                if isinstance(frame, StreamReset):
+                    assert frame.stream_id == 1 and frame.error_code == ErrorCodes.CANCEL
+                    reset.set()
+                elif isinstance(frame, ResponseReceived) and frame.stream_id == 3:
+                    assert (b":status", b"200") in frame.headers
+                    get_ok.set()
+
+    async with asyncio.timeout(2), TaskGroup(asyncio.get_running_loop()) as tasks:
+        protocol = H2Protocol(
+            ASGIWrapper(app),
+            Config.from_mapping(websocket_close_timeout=0.02),
+            WorkerContext(None),
+            tasks,
+            ConnectionState({}),
+            False,
+            None,
+            None,
+            send,
+        )
+        await protocol.initiate()
+        await protocol.handle(RawData(client.data_to_send()))
+        await reset.wait()
+        await disconnected.wait()
+        assert protocol.idle and not protocol.closed
+        assert 1 not in protocol._stream_credit
+        client.send_headers(3, [(":method", "GET"), *headers], end_stream=True)
+        await protocol.handle(RawData(client.data_to_send()))
+        await get_ok.wait()
+        await protocol.handle(Closed())
+    assert received == [{"type": "websocket.disconnect", "code": 1006, "reason": None}]
+
+
+@pytest.mark.asyncio
 async def test_automatic_pong_does_not_block_window_update() -> None:
     client = H2Connection()
     client.initiate_connection()

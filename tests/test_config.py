@@ -47,6 +47,37 @@ def test_h2_setting_limits(name: str, minimum: int, maximum: int) -> None:
         assert getattr(config, name) == maximum
 
 
+def test_websocket_close_timeout() -> None:
+    config = Config()
+    assert config.websocket_close_timeout == 5.0
+    assert "websocket_close_timeout" not in vars(config)
+    assert Config.from_mapping(websocket_close_timeout=0).websocket_close_timeout == 0
+    for value in (-1, float("nan"), float("inf"), True, None, "invalid"):
+        with pytest.raises(ValueError, match="websocket_close_timeout"):
+            Config.from_mapping(websocket_close_timeout=value)
+
+
+def test_websocket_close_timeout_class_defaults() -> None:
+    class CustomConfig(Config):
+        websocket_close_timeout: float = 2
+
+    config = CustomConfig()
+    assert "websocket_close_timeout" not in vars(config)
+    assert config.websocket_close_timeout == 2
+    config.websocket_close_timeout = 1.5
+    assert config.websocket_close_timeout == 1.5
+    assert CustomConfig().websocket_close_timeout == 2
+
+    StringConfig = type("StringConfig", (Config,), {"websocket_close_timeout": "0.5"})
+    assert StringConfig().websocket_close_timeout == 0.5
+
+    class InvalidConfig(Config):
+        websocket_close_timeout = -1.0
+
+    with pytest.raises(ValueError, match="websocket_close_timeout"):
+        InvalidConfig()
+
+
 def test_invalid_h2_config_sources(tmp_path: Path) -> None:
     class InvalidConfig(Config):
         h2_max_inbound_frame_size = 8192

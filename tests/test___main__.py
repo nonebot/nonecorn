@@ -50,6 +50,7 @@ def test_load_config(monkeypatch: MonkeyPatch) -> None:
         ("--max-requests-jitter", 17, "max_requests_jitter"),
         ("--pid", "/path", "pid_path"),
         ("--root-path", "/path", "root_path"),
+        ("--websocket-close-timeout", 0.25, "websocket_close_timeout"),
         ("--workers", 2, "workers"),
     ],
 )

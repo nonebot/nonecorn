@@ -33,11 +33,13 @@ from hypercorn.protocol.ws_stream import (
 )
 from hypercorn.typing import (
     ConnectionState,
+    TaskGroup as TaskGroupProtocol,
     WebsocketAcceptEvent,
     WebsocketCloseEvent,
     WebsocketResponseBodyEvent,
     WebsocketResponseStartEvent,
     WebsocketSendEvent,
+    WorkerContext as WorkerContextProtocol,
 )
 from hypercorn.utils import ClientDisconnectedError, UnexpectedMessageError
 
@@ -180,6 +182,7 @@ async def _stream() -> WSStream:
         AsyncMock(), Config(), WorkerContext(None), AsyncMock(), False, None, None, AsyncMock(), 1
     )
     stream.task_group.spawn_app.return_value = AsyncMock()  # type: ignore
+    stream.task_group.spawn = Mock()  # type: ignore[method-assign]
     stream.app_put = AsyncMock()
     stream.config._log = AsyncMock(spec=Logger)
     return stream
@@ -573,6 +576,9 @@ async def test_fragmented_message_with_control_frames(stream: WSStream) -> None:
     await stream.app_send({"type": "websocket.send", "text": "b", "bytes": None})
     await stream.app_send({"type": "websocket.close", "code": 1000, "reason": None})
     await stream.app_send(None)
+    assert stream.app_state == AppState.CLOSING
+    client = WSConnection(ConnectionType.CLIENT)
+    await stream.handle(Data(1, client.send(CloseConnection(code=1000))))
     assert stream.send.await_args_list == [
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Data(1, b"\x01\x01a")),
@@ -680,6 +686,61 @@ async def test_peer_ends_stream_without_websocket_close(stream: WSStream) -> Non
     stream.app_put.assert_awaited_once()
     assert stream.send.await_args_list.count(call(StreamClosed(1))) == 1
     stream.config.log.access.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [True, False])
+async def test_close_timeout_asyncio(reply: bool) -> None:
+    async with asyncio.timeout(2), TaskGroup(asyncio.get_running_loop()) as tasks:
+        await check_close_timeout(WorkerContext(None), tasks, reply)
+
+
+@pytest.mark.trio
+@pytest.mark.parametrize("reply", [True, False])
+async def test_close_timeout_trio(reply: bool) -> None:
+    import trio
+
+    from hypercorn.trio.task_group import TaskGroup as TrioTasks
+    from hypercorn.trio.worker_context import WorkerContext as TrioContext
+
+    with trio.fail_after(2):
+        async with TrioTasks() as tasks:
+            await check_close_timeout(TrioContext(None), tasks, reply)
+
+
+async def check_close_timeout(
+    context: WorkerContextProtocol, tasks: TaskGroupProtocol, reply: bool
+) -> None:
+    # A real reply must release the timer without delaying task group exit.
+    config = Config.from_mapping(websocket_close_timeout=60 if reply else 0.02)
+    put, send = AsyncMock(), AsyncMock()
+    stream = WSStream(AsyncMock(), config, context, AsyncMock(), False, None, None, send, 1)
+    await stream.handle(
+        Request(1, [(b"sec-websocket-version", b"13")], "2", "CONNECT", b"/", ConnectionState({}))
+    )
+    stream.task_group = tasks
+    stream.app_put = put
+    await stream.app_send({"type": "websocket.accept", "headers": [], "subprotocol": None})
+    await stream.app_send({"type": "websocket.close", "code": 1000, "reason": "done"})
+    put.assert_not_awaited()
+    client = WSConnection(ConnectionType.CLIENT)
+    frame = Data(1, client.send(CloseConnection(code=1001, reason="bye")))
+    if reply:
+        await stream.handle(frame)
+    else:
+        await stream._finished.wait()
+        await stream.handle(frame)  # Late reply after the deadline.
+    await stream.handle(StreamClosed(1))
+    await stream.app_send(None)
+    put.assert_awaited_once_with(
+        {
+            "type": "websocket.disconnect",
+            "code": 1001 if reply else 1006,
+            "reason": "bye" if reply else None,
+        }
+    )
+    assert send.await_args_list[-1] == call(StreamClosed(1, abort=not reply))
+    assert len(send.await_args_list) == 3
 
 
 @pytest.mark.asyncio

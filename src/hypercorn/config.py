@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import logging
+import math
 import os
 import platform
 import re
@@ -52,6 +53,19 @@ def validate_h2_setting(name: str, value: Any) -> int:
             f"{name} must be an integer between {minimum} and {maximum}, got {value!r}"
         )
     return value
+
+
+def validate_websocket_close_timeout(value: Any) -> float:
+    error = "websocket_close_timeout must be a finite non-negative number"
+    if isinstance(value, bool):
+        raise ValueError(error)
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(error) from exc
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(error)
+    return timeout
 
 
 @dataclass
@@ -127,6 +141,7 @@ class Config:
     user: int | None = None
     verify_flags: VerifyFlags | None = None
     verify_mode: VerifyMode | None = None
+    websocket_close_timeout: float = 5 * SECONDS
     websocket_enable_per_message_deflate: bool = True
     websocket_max_message_size = 16 * 1024 * 1024 * BYTES
     websocket_ping_interval: float | None = None
@@ -140,10 +155,16 @@ class Config:
         # A Config subclass can also supply settings as class attributes.
         for name in H2_SETTING_LIMITS:
             validate_h2_setting(name, getattr(self, name))
+        timeout = validate_websocket_close_timeout(self.websocket_close_timeout)
+        # Keep numeric defaults on the class, but normalize values such as "0.5".
+        if not isinstance(self.websocket_close_timeout, (int, float)):
+            super().__setattr__("websocket_close_timeout", timeout)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in H2_SETTING_LIMITS:
             validate_h2_setting(name, value)
+        elif name == "websocket_close_timeout":
+            value = validate_websocket_close_timeout(value)
         super().__setattr__(name, value)
 
     def set_cert_reqs(self, value: int) -> None:

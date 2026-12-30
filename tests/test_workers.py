@@ -58,6 +58,7 @@ def test_worker_settings() -> None:
     cfg.set("websocket_enable_per_message_deflate", False)
     cfg.set("wsgi_drop_underscore_headers", False)
     cfg.set("websocket_ping_interval", "2.5")
+    cfg.set("websocket_close_timeout", "0.25")
     cfg.set("websocket_max_message_size", 0)
     cfg.set("read_timeout", 1)
     cfg.set("verify_flags", None)
@@ -69,6 +70,7 @@ def test_worker_settings() -> None:
     assert config.verify_flags is None
     assert config.logconfig == "json:log.json"
     assert config.websocket_ping_interval == 2.5
+    assert config.websocket_close_timeout == 0.25
     assert config.websocket_max_message_size == sys.maxsize
     assert not config.handle_ws_ping
     assert not config.websocket_enable_per_message_deflate

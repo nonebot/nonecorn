@@ -349,13 +349,17 @@ class H2Protocol:
                 case StreamClosed():
                     await self._close_stream(event.stream_id)
                     buffer = self.stream_buffers.get(event.stream_id)
-                    if buffer is not None and not buffer.end_stream_queued:
-                        # The app exited mid-response. No final frame will follow.
+                    if event.abort or (buffer is not None and not buffer.end_stream_queued):
+                        # A timed-out WebSocket may still be blocked on window
+                        # credit, or its local END_STREAM may already be flushed.
                         self._clear_stream_credit(event.stream_id)
                         await self._close_buffer(event.stream_id)
                         try:
                             self.connection.reset_stream(
-                                event.stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR
+                                event.stream_id,
+                                h2.errors.ErrorCodes.CANCEL
+                                if event.abort
+                                else h2.errors.ErrorCodes.INTERNAL_ERROR,
                             )
                         except h2.exceptions.StreamClosedError:
                             pass

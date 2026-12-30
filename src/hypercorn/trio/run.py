@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import signal
 from collections.abc import Awaitable, Callable
 from functools import partial
 from multiprocessing.synchronize import Event as EventType
@@ -140,6 +141,12 @@ async def _create_listeners(
     return listeners
 
 
+async def _wait_for_sigterm() -> None:
+    # With --workers 0 there is no parent to relay SIGTERM via shutdown_event.
+    with trio.open_signal_receiver(signal.SIGTERM) as signals:
+        await anext(signals)
+
+
 def trio_worker(
     config: Config, sockets: Sockets | None = None, shutdown_event: EventType | None = None
 ) -> None:
@@ -155,7 +162,7 @@ def trio_worker(
         config.wsgi_refuse_underscore_headers,
     )
 
-    shutdown_trigger = None
+    shutdown_trigger: Callable[..., Awaitable[None]] = _wait_for_sigterm
     if shutdown_event is not None:
         shutdown_trigger = partial(check_multiprocess_shutdown_event, shutdown_event, trio.sleep)
 

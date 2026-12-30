@@ -20,7 +20,13 @@ from gunicorn.sock import TCPSocket
 from gunicorn.workers.base import Worker
 
 from hypercorn.asyncio import serve as asyncio_serve
-from hypercorn.config import Config as _Config, H2_SETTING_LIMITS, Sockets, validate_h2_setting
+from hypercorn.config import (
+    Config as _Config,
+    H2_SETTING_LIMITS,
+    Sockets,
+    validate_h2_setting,
+    validate_websocket_close_timeout,
+)
 
 
 class Config(_Config):
@@ -97,6 +103,7 @@ _EXTRA_SETTINGS = {
     "startup_timeout": _positive_float,
     "verify_flags": validate_pos_int,
     "verify_mode": validate_pos_int,
+    "websocket_close_timeout": validate_websocket_close_timeout,
     "websocket_enable_per_message_deflate": validate_bool,
     "websocket_max_message_size": validate_pos_int,
     "websocket_ping_interval": _positive_float,

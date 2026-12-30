@@ -45,6 +45,14 @@ class EventWrapper:
     async def wait(self) -> None:
         await self._event.wait()
 
+    async def wait_for(self, timeout: float) -> bool:
+        try:
+            async with asyncio.timeout(timeout):
+                await self._event.wait()
+        except TimeoutError:
+            return False
+        return True
+
     async def set(self) -> None:
         self._event.set()
 
