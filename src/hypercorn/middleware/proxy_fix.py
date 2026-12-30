@@ -41,6 +41,7 @@ class ProxyFixMiddleware:
                 is not None
             ):
                 for part in value.split(";"):
+                    part = part.lstrip()
                     if part.startswith("for="):
                         client = part[4:].strip()
                     elif part.startswith("host="):

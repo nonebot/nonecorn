@@ -43,7 +43,15 @@ async def test_proxy_fix_legacy() -> None:
 
 
 @pytest.mark.asyncio
-async def test_proxy_fix_modern() -> None:
+@pytest.mark.parametrize(
+    "forwarded",
+    [
+        b"for=127.0.0.2;proto=https;host=example.com",
+        b"proto=https;  host=example.com;\tfor=127.0.0.2",
+        b"host=example.com; proto=https; for=127.0.0.2",
+    ],
+)
+async def test_proxy_fix_modern(forwarded: bytes) -> None:
     mock = AsyncMock()
     app = ProxyFixMiddleware(mock, mode="modern")
     scope: HTTPScope = {
@@ -57,7 +65,7 @@ async def test_proxy_fix_modern() -> None:
         "query_string": b"",
         "root_path": "",
         "headers": [
-            (b"forwarded", b"for=127.0.0.1;proto=http,for=127.0.0.2;proto=https;host=example.com"),
+            (b"forwarded", b"for=127.0.0.1;proto=http," + forwarded),
         ],
         "client": ("127.0.0.3", 80),
         "server": None,

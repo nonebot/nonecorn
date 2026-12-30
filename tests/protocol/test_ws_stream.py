@@ -450,6 +450,7 @@ async def test_send_reject(stream: WSStream) -> None:
             state=ConnectionState({}),
         )
     )
+    stream.app_put = AsyncMock()
     await stream.app_send(
         cast(
             WebsocketResponseStartEvent,
@@ -461,6 +462,9 @@ async def test_send_reject(stream: WSStream) -> None:
         cast(WebsocketResponseBodyEvent, {"type": "websocket.http.response.body", "body": b"Body"})
     )
     assert stream.app_state == AppState.CLOSED  # type: ignore
+    stream.app_put.assert_awaited_once_with(
+        {"type": "websocket.disconnect", "code": 1005, "reason": None}
+    )
     stream.send.assert_called()
     assert stream.send.call_args_list == [
         call(Response(stream_id=1, headers=[], status_code=200)),
@@ -468,6 +472,26 @@ async def test_send_reject(stream: WSStream) -> None:
         call(EndBody(stream_id=1)),
     ]
     stream.config._log.access.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_reject_during_spawn(stream: WSStream) -> None:
+    stream.app_put = None
+    put = AsyncMock()
+
+    async def spawn_app(*args: Any) -> AsyncMock:
+        await stream.app_send({"type": "websocket.close", "code": 1000, "reason": None})
+        return put
+
+    stream.task_group.spawn_app.side_effect = spawn_app  # type: ignore
+    await stream.handle(
+        Request(1, [(b"sec-websocket-version", b"13")], "2", "CONNECT", b"/", ConnectionState({}))
+    )
+    await stream.handle(StreamClosed(1))
+    assert put.await_args_list == [
+        call({"type": "websocket.connect"}),
+        call({"type": "websocket.disconnect", "code": 1005, "reason": None}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -485,6 +509,7 @@ async def test_rejection_closes_after_last_part(
     if version == "2":
         headers = [(b"sec-websocket-version", b"13")]
     await stream.handle(Request(1, headers, version, "GET", b"/", ConnectionState({})))
+    stream.app_put = AsyncMock()
     await stream.app_send(
         {
             "type": "websocket.http.response.start",
@@ -515,6 +540,7 @@ async def test_rejection_closes_after_last_part(
             }
         )
         assert not stream.idle
+        stream.app_put.assert_not_awaited()
         assert stream.send.await_args_list == expected
         await stream.app_send(
             {"type": "websocket.http.response.trailers", "headers": [(b"x-b", b"2")]}
@@ -523,6 +549,9 @@ async def test_rejection_closes_after_last_part(
     else:
         expected.append(call(EndBody(stream_id=1)))
     assert stream.send.await_args_list == expected
+    stream.app_put.assert_awaited_once_with(
+        {"type": "websocket.disconnect", "code": 1005, "reason": None}
+    )
     await stream.app_send(None)
     await stream.app_send(None)
     assert stream.app_state == AppState.CLOSED
@@ -661,6 +690,8 @@ async def test_server_close_receives_peer_reply(stream: WSStream) -> None:
     await stream.app_send({"type": "websocket.accept"})
     stream.app_put = AsyncMock()
     await stream.app_send({"type": "websocket.close", "code": 1000, "reason": "finished"})
+    # Report the peer's reply, which can differ from the local close frame.
+    stream.app_put.assert_not_awaited()
     client = WSConnection(ConnectionType.CLIENT)
     client.receive_data(stream.send.await_args_list[-1].args[0].data)
     assert list(client.events()) == [CloseConnection(code=1000, reason="finished")]

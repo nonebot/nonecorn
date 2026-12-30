@@ -42,6 +42,7 @@ from ..typing import (
     TaskGroup,
     WebsocketAcceptEvent,
     WebsocketCloseEvent,
+    WebsocketDisconnectEvent,
     WebsocketReceiveEvent,
     WebsocketResponseBodyEvent,
     WebsocketResponseStartEvent,
@@ -215,6 +216,7 @@ class WSStream:
         self.client = client
         self.closed = False
         self._stream_closed_sent = False
+        self._pending_disconnect: WebsocketDisconnectEvent | None = None
         self._peer_ended = False
         self.config = config
         self.context = context
@@ -303,6 +305,9 @@ class WSStream:
                         self.app, self.config, self.scope, self.app_send
                     )
                     await self.app_put({"type": "websocket.connect"})
+                    if self._pending_disconnect is not None:
+                        await self.app_put(self._pending_disconnect)
+                        self._pending_disconnect = None
             case StreamClosed(), AppState.OPEN | AppState.CLOSED:
                 self.app_state = AppState.CLOSED
                 self.closed = True
@@ -493,8 +498,16 @@ class WSStream:
         await self._close_stream()
 
     async def _notify_disconnect(self, code: int, reason: str | None) -> None:
-        if self.app_put is not None:
-            await self.app_put({"type": "websocket.disconnect", "code": code, "reason": reason})
+        message: WebsocketDisconnectEvent = {
+            "type": "websocket.disconnect",
+            "code": code,
+            "reason": reason,
+        }
+        if self.app_put is None:
+            # An eager app may reject the handshake before spawn_app returns.
+            self._pending_disconnect = message
+        else:
+            await self.app_put(message)
 
     async def _close_stream(self) -> None:
         if self.closed or self._stream_closed_sent:
@@ -521,6 +534,7 @@ class WSStream:
         self.app_state = AppState.CLOSED
         for event in events:
             await self.send(event)
+        await self._notify_disconnect(CloseReason.NO_STATUS_RCVD.value, None)
         await self.config.log.access(self.scope, self.response, time() - self.start_time)
 
     async def _send_wsproto_event(
