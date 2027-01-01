@@ -42,6 +42,7 @@ from ..typing import (
     TaskGroup,
     WebsocketAcceptEvent,
     WebsocketCloseEvent,
+    WebsocketControlEvent,
     WebsocketDisconnectEvent,
     WebsocketReceiveEvent,
     WebsocketResponseBodyEvent,
@@ -401,8 +402,10 @@ class WSStream:
                     )
                 await self._send_wsproto_event(event)
             case {"type": "websocket.ping"}, AppState.CONNECTED, False:
+                message = cast(WebsocketControlEvent, message)
                 await self._send_wsproto_event(Ping(payload=message.get("data", b"")))
             case {"type": "websocket.pong"}, AppState.CONNECTED, False:
+                message = cast(WebsocketControlEvent, message)
                 await self._send_wsproto_event(Pong(payload=message.get("data", b"")))
             case None, AppState.HANDSHAKE, False:
                 self.app_state = AppState.CLOSED

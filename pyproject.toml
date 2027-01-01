@@ -43,12 +43,14 @@ uvloop = ["uvloop"]
 dev = [
     "httpx",
     "hypothesis",
+    "mypy",
     "pytest",
     "pytest-asyncio",
     "pytest-cov",
     "pytest-sugar",
     "pytest-trio",
-    "trio"
+    "trio",
+    "types-gunicorn>=27.0.1",
 ]
 
 [project.scripts]

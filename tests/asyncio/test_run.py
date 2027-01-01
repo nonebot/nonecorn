@@ -53,6 +53,7 @@ async def test_shutdown_with_blocked_writer(kind: str) -> None:
             await writer.drain()
             headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
             assert headers.startswith(b"HTTP/1.1 101" if kind == "ws" else b"HTTP/1.1 200")
+            assert isinstance(writer.transport, asyncio.ReadTransport)
             writer.transport.pause_reading()
             start = asyncio.get_running_loop().time()
             stop.set()

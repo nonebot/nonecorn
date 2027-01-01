@@ -42,7 +42,7 @@ async def slow_framework(
             break
 
 
-@pytest_asyncio.fixture(name="server", scope="function")  # type: ignore[untyped-decorator]
+@pytest_asyncio.fixture(name="server", scope="function")
 async def _server() -> AsyncGenerator[TCPServer]:
     event_loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
 
@@ -66,8 +66,9 @@ async def _server() -> AsyncGenerator[TCPServer]:
 @pytest.mark.asyncio
 async def test_http1_keep_alive_pre_request(server: TCPServer) -> None:
     await server.reader.send(b"GET")  # type: ignore
-    await asyncio.sleep(2 * KEEP_ALIVE_TIMEOUT)
-    assert server.writer.is_closed  # type: ignore
+    assert isinstance(server.writer, MemoryWriter)
+    assert await asyncio.wait_for(server.writer.receive(), timeout=1) == b""
+    assert server.writer.is_closed
 
 
 @pytest.mark.asyncio

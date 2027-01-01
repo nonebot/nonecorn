@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import httpx  # type: ignore
+import httpx
 import pytest
 import trio
 
@@ -32,7 +32,7 @@ async def app(scope, receive, send) -> None:  # type: ignore
 @pytest.mark.trio
 async def test_keep_alive_max_requests_regression() -> None:
     config = Config()
-    config.bind = ["0.0.0.0:1234"]
+    config.bind = ["127.0.0.1:1234"]
     config.accesslog = "-"  # Log to stdout/err
     config.errorlog = "-"
     config.keep_alive_max_requests = 2
@@ -52,7 +52,7 @@ async def test_keep_alive_max_requests_regression() -> None:
         # Make sure that we properly clean up connections when `keep_alive_max_requests`
         # is hit such that the client stays good over multiple hangups.
         for _ in range(10):
-            result = await client.post("http://0.0.0.0:1234/test", json={"key": "value"})
+            result = await client.post("http://127.0.0.1:1234/test", json={"key": "value"})
             result.raise_for_status()
 
         shutdown.set()
@@ -61,7 +61,7 @@ async def test_keep_alive_max_requests_regression() -> None:
 @pytest.mark.trio
 async def test_handle_isolate_state() -> None:
     config = Config()
-    config.bind = ["0.0.0.0:1234"]
+    config.bind = ["127.0.0.1:1234"]
     config.accesslog = "-"  # Log to stdout/err
     config.errorlog = "-"
 
@@ -96,10 +96,10 @@ async def test_handle_isolate_state() -> None:
 
         client = httpx.AsyncClient()
 
-        result = await client.get("http://0.0.0.0:1234/")
+        result = await client.get("http://127.0.0.1:1234/")
         assert result.content == b""
 
-        result = await client.get("http://0.0.0.0:1234/")
+        result = await client.get("http://127.0.0.1:1234/")
         assert result.content == b""
 
         shutdown.set()

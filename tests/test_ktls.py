@@ -99,9 +99,10 @@ async def test_ktls_extension_is_per_connection(websocket: bool) -> None:
         assert (extension in scope["extensions"]) is active
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux kTLS")
 @pytest.mark.parametrize("backend", ["asyncio", "uvloop", "trio"])
 def test_ktls_https(backend: str, tmp_path: Path) -> None:
+    if sys.platform != "linux":
+        pytest.skip("Linux kTLS")
     if backend == "trio":
         trio = pytest.importorskip("trio")
     factory = pytest.importorskip("uvloop").new_event_loop if backend == "uvloop" else None

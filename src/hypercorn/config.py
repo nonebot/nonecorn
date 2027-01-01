@@ -5,10 +5,10 @@ import importlib.util
 import logging
 import math
 import os
-import platform
 import re
 import socket
 import stat
+import sys
 import tomllib
 import types
 import warnings
@@ -327,6 +327,8 @@ class Config:
         for bind in binds:
             binding: Any = None
             if bind.startswith("unix:"):
+                if not hasattr(socket, "AF_UNIX"):
+                    raise ValueError("Unix sockets are unavailable on this platform")
                 sock = socket.socket(socket.AF_UNIX, type_)
                 binding = bind[5:]
                 try:
@@ -351,17 +353,12 @@ class Config:
                 if type_ == socket.SOCK_STREAM:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-                if self.workers > 1:
-                    try:
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                    except AttributeError:
-                        pass
+                if self.workers > 1 and hasattr(socket, "SO_REUSEPORT"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
                 binding = (host, port)
 
-            if platform.system() == "Windows":
-                sock.setsockopt(
-                    socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1  # type: ignore[attr-defined]
-                )
+            if sys.platform == "win32":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             else:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
@@ -370,6 +367,8 @@ class Config:
                     current_umask = os.umask(self.umask)
                 sock.bind(binding)
                 if self.user is not None and self.group is not None:
+                    if not hasattr(os, "chown"):
+                        raise ValueError("Socket ownership cannot be set on this platform")
                     os.chown(binding, self.user, self.group)
                 if self.umask is not None:
                     os.umask(current_umask)

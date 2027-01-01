@@ -2,21 +2,22 @@ import asyncio
 import signal
 import sys
 from argparse import BooleanOptionalAction
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from ssl import SSLContext, VerifyFlags, VerifyMode
-from typing import Any, ClassVar
+from typing import Any, cast, ClassVar
 
 from gunicorn.config import (
     Config as GunicornConfig,
-    KNOWN_SETTINGS,
+    KNOWN_SETTINGS as _KNOWN_SETTINGS,
     Setting as GunicornSetting,
     validate_bool,
     validate_list_string,
     validate_pos_int,
     validate_string,
 )
-from gunicorn.sock import TCPSocket
+from gunicorn.sock import BaseSocket
 from gunicorn.workers.base import Worker
 
 from hypercorn.asyncio import serve as asyncio_serve
@@ -27,6 +28,12 @@ from hypercorn.config import (
     validate_h2_setting,
     validate_websocket_close_timeout,
 )
+
+# SettingMeta registers classes, although types-gunicorn describes instances.
+KNOWN_SETTINGS = cast(list[type[GunicornSetting]], _KNOWN_SETTINGS)
+_SHUTDOWN_SIGNALS: tuple[signal.Signals, ...] = (signal.SIGTERM, signal.SIGINT)
+if sys.platform != "win32":
+    _SHUTDOWN_SIGNALS += (signal.SIGQUIT,)
 
 
 class Config(_Config):
@@ -55,7 +62,7 @@ class Config(_Config):
         return self.sockets
 
 
-def transfer_sock(gunicorn_sock: list[TCPSocket]) -> Sockets:
+def transfer_sock(gunicorn_sock: list[BaseSocket]) -> Sockets:
     secure_sockets = []
     insecure_sockets = []
     for sock in gunicorn_sock:
@@ -83,7 +90,7 @@ def _h2_option(name: str, value: Any) -> int:
 
 # Gunicorn takes a snapshot of its settings before importing a -k worker.
 # Use the same validators for pre-registered options and late-loaded Python files.
-_EXTRA_SETTINGS = {
+_EXTRA_SETTINGS: dict[str, Callable[[Any], Any]] = {
     "alpn_protocols": validate_list_string,
     "alt_svc_headers": validate_list_string,
     "debug": validate_bool,
@@ -113,8 +120,42 @@ _EXTRA_SETTINGS = {
 }
 
 
+def _register_protocol_setting(setting: type[GunicornSetting]) -> None:
+    if hasattr(setting, "nonecorn_explicit"):
+        return
+
+    def init(self: GunicornSetting) -> None:
+        # Gunicorn also calls set() to validate the default during construction.
+        setting.__init__(self)
+        setattr(self, "nonecorn_explicit", False)
+
+    def set_value(self: GunicornSetting, value: Any) -> None:
+        setting.set(self, value)
+        setattr(self, "nonecorn_explicit", True)
+
+    # Keep the native validator, CLI and help. SettingMeta appends the subclass
+    # automatically, so put it back in the original slot without a duplicate.
+    tracked: Any = type(
+        setting.__name__,
+        (setting,),
+        {
+            "validator": setting.validator,
+            "desc": setting.desc,
+            "nonecorn_explicit": False,
+            "__init__": init,
+            "set": set_value,
+        },
+    )
+    tracked.order = setting.order
+    KNOWN_SETTINGS.remove(tracked)
+    KNOWN_SETTINGS[KNOWN_SETTINGS.index(setting)] = tracked
+
+
 def _register_settings() -> None:
     known = {setting.name: setting for setting in KNOWN_SETTINGS}
+    for name in ("http_protocols", "http2_cleartext"):
+        if name in known:
+            _register_protocol_setting(known[name])
     options = {flag for setting in KNOWN_SETTINGS for flag in setting.cli or ()}
     for name, validator in _EXTRA_SETTINGS.items():
         flags = [f"--{name.replace('_', '-')}", f"--{name}"]
@@ -202,7 +243,11 @@ def _explicit_options(cfg: GunicornConfig) -> set[str]:
         for flag in setting.cli or ()
         if flag.startswith("--")
     }
-    explicit = set()
+    explicit = {
+        name
+        for name in ("http_protocols", "http2_cleartext")
+        if getattr(cfg.settings.get(name), "nonecorn_explicit", False)
+    }
     for args in (sys.argv[1:], cfg.get_cmd_args_from_env()):
         for arg in args:
             if arg == "--":
@@ -233,6 +278,15 @@ def _protocol_settings(cfg: GunicornConfig, file_config: dict[str, Any]) -> dict
     if cleartext != "off" or "http2_cleartext" in explicit:
         values.setdefault("http2_cleartext", cleartext)
     return values
+
+
+def _copy_log_config(value: Any) -> Any:
+    # Logging configs may also contain live streams, factories and handlers.
+    if isinstance(value, dict):
+        return {key: _copy_log_config(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_log_config(item) for item in value]
+    return value
 
 
 def _worker_config(cfg: GunicornConfig, overrides: dict[str, Any]) -> Config:
@@ -289,6 +343,10 @@ def _worker_config(cfg: GunicornConfig, overrides: dict[str, Any]) -> Config:
         values["verify_flags"] = VerifyFlags(values["verify_flags"])
     config = Config()
     for name, value in values.items():
+        if name == "logconfig_dict":
+            value = _copy_log_config(value)
+        elif isinstance(value, list):
+            value = value.copy()
         if value is not None:
             setattr(config, name, value)
     config.gunicorn_config = cfg
@@ -305,8 +363,9 @@ class HypercornAsyncioWorker(Worker):
     def init_signals(self) -> None:
         for sig in self.SIGNALS:
             signal.signal(sig, signal.SIG_DFL)
-        signal.signal(signal.SIGUSR1, self.handle_usr1)
-        signal.siginterrupt(signal.SIGUSR1, False)
+        if sys.platform != "win32":
+            signal.signal(signal.SIGUSR1, self.handle_usr1)
+            signal.siginterrupt(signal.SIGUSR1, False)
 
     async def _asyncio_serve(self) -> None:
         loop = asyncio.get_running_loop()
@@ -321,7 +380,7 @@ class HypercornAsyncioWorker(Worker):
             self.booted = True
             await shutdown.wait()
 
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):
+        for sig in _SHUTDOWN_SIGNALS:
             loop.add_signal_handler(sig, handle_signal, sig)
         async with asyncio.TaskGroup() as tasks:
             heartbeat = tasks.create_task(self.asyncio_callback_notify())
@@ -340,7 +399,7 @@ class HypercornAsyncioWorker(Worker):
             if await anext(signals) != signal.SIGTERM:
                 self.config.graceful_timeout = 0
 
-        with trio.open_signal_receiver(signal.SIGTERM, signal.SIGINT, signal.SIGQUIT) as signals:
+        with trio.open_signal_receiver(*_SHUTDOWN_SIGNALS) as signals:
             async with trio.open_nursery() as nursery:
                 nursery.start_soon(self.trio_callback_notify)
                 try:
@@ -352,7 +411,8 @@ class HypercornAsyncioWorker(Worker):
         # Gunicorn sets booted before run(). Hypercorn starts its shutdown trigger
         # only after ASGI startup and listener creation have succeeded.
         self.booted = False
-        self.config.sockets = transfer_sock(self.sockets)
+        # Gunicorn passes its listener wrappers (TCP or Unix) to the worker.
+        self.config.sockets = transfer_sock(cast(list[BaseSocket], self.sockets))
         if self.config.worker_class == "trio":
             import trio
 

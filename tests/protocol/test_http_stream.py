@@ -33,9 +33,10 @@ from hypercorn.typing import (
     WorkerContext as WorkerContextProtocol,
 )
 from hypercorn.utils import UnexpectedMessageError, UnsupportedMessageError
+from tests.helpers import as_async_mock
 
 
-@pytest_asyncio.fixture(name="stream")  # type: ignore[untyped-decorator]
+@pytest_asyncio.fixture(name="stream")
 async def _stream() -> HTTPStream:
     stream = HTTPStream(
         AsyncMock(), Config(), WorkerContext(None), AsyncMock(), False, None, None, AsyncMock(), 1
@@ -220,7 +221,7 @@ async def test_send_response(stream: HTTPStream) -> None:
         cast(HTTPResponseBodyEvent, {"type": "http.response.body", "body": b"Body"})
     )
     assert stream.app_state == AppState.CLOSED  # type: ignore
-    stream.app_put.assert_awaited_once_with({"type": "http.disconnect"})  # type: ignore
+    stream.app_put.assert_awaited_once_with({"type": "http.disconnect"})
     stream.send.assert_called()
     assert stream.send.call_args_list == [
         call(Response(stream_id=1, headers=[], status_code=200)),
@@ -230,8 +231,8 @@ async def test_send_response(stream: HTTPStream) -> None:
     stream.config._log.access.assert_called()
     await stream.handle(StreamClosed(1))
     await stream.app_send(None)
-    stream.app_put.assert_awaited_once()  # type: ignore
-    stream.config.log.access.assert_awaited_once()  # type: ignore
+    stream.app_put.assert_awaited_once()
+    as_async_mock(stream.config.log.access).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -417,7 +418,7 @@ async def test_send_trailers(stream: HTTPStream, te: bytes) -> None:
         cast(HTTPResponseBodyEvent, {"type": "http.response.body", "body": b"Body"})
     )
     await stream.app_send({"type": "http.response.trailers", "headers": [(b"X", b"V")]})
-    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    assert call(StreamClosed(1)) not in as_async_mock(stream.send).await_args_list
     await stream.app_send(None)
     await stream.app_send(None)
     assert stream.send.call_args_list == [  # type: ignore
@@ -478,7 +479,7 @@ async def test_send_trailers_only(stream: HTTPStream) -> None:
     )
     headers = [(b"grpc-status", b"0")]
     await stream.app_send({"type": "http.response.trailers", "headers": headers})
-    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    assert call(StreamClosed(1)) not in as_async_mock(stream.send).await_args_list
     await stream.app_send(None)
     await stream.app_send(None)
     assert stream.send.call_args_list == [  # type: ignore
@@ -541,7 +542,9 @@ async def test_close_during_final_trailers(stream: HTTPStream, version: str) -> 
     assert send.await_args_list == [
         call(TrailerHeadersSend(stream_id=1, headers=headers)),
     ]
-    stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
+    as_async_mock(stream.config.log.access).assert_awaited_once_with(
+        stream.scope, stream.response, ANY
+    )
 
 
 @pytest.mark.asyncio
@@ -559,14 +562,14 @@ async def test_split_trailers(stream: HTTPStream, version: str) -> None:
     await stream.app_send(
         {"type": "http.response.trailers", "headers": first, "more_trailers": True}
     )
-    stream.send.assert_awaited_once_with(Response(1, [], 200))
+    as_async_mock(stream.send).assert_awaited_once_with(Response(1, [], 200))
     stream.app_put.assert_not_awaited()  # type: ignore
     await stream.app_send({"type": "http.response.trailers", "headers": last})
     stream.app_put.assert_awaited_once_with({"type": "http.disconnect"})  # type: ignore
-    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    assert call(StreamClosed(1)) not in as_async_mock(stream.send).await_args_list
     await stream.app_send(None)
     await stream.app_send(None)
-    assert stream.send.await_args_list == [
+    assert as_async_mock(stream.send).await_args_list == [
         call(Response(1, [], 200)),
         call(TrailerHeadersSend(1, first + last)),
         call(StreamClosed(1)),
@@ -584,14 +587,14 @@ async def test_split_trailers_only(stream: HTTPStream, version: str) -> None:
     await stream.app_send(
         {"type": "http.response.trailers", "headers": first, "more_trailers": True}
     )
-    stream.send.assert_not_awaited()
+    as_async_mock(stream.send).assert_not_awaited()
     stream.app_put.assert_not_awaited()  # type: ignore
     await stream.app_send({"type": "http.response.trailers", "headers": last})
     stream.app_put.assert_awaited_once_with({"type": "http.disconnect"})  # type: ignore
-    assert call(StreamClosed(1)) not in stream.send.await_args_list
+    assert call(StreamClosed(1)) not in as_async_mock(stream.send).await_args_list
     await stream.app_send(None)
     await stream.app_send(None)
-    assert stream.send.await_args_list == [
+    assert as_async_mock(stream.send).await_args_list == [
         call(Response(1, first + last, 200, end_stream=True)),
         call(StreamClosed(1)),
     ]
@@ -616,14 +619,16 @@ async def test_zero_copy_and_body_close_once(stream: HTTPStream) -> None:
         }
     )
     await stream.app_send(None)
-    assert stream.send.await_args_list == [
+    assert as_async_mock(stream.send).await_args_list == [
         call(Response(stream_id=1, headers=[], status_code=200)),
         call(Body(stream_id=1, data=b"start", flush=True)),
         call(ZeroCopySend(stream_id=1, file=42, offset=3, count=7)),
         call(EndBody(stream_id=1, headers=headers)),
         call(StreamClosed(stream_id=1)),
     ]
-    stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
+    as_async_mock(stream.config.log.access).assert_awaited_once_with(
+        stream.scope, stream.response, ANY
+    )
 
 
 @pytest.mark.asyncio
@@ -635,7 +640,7 @@ async def test_pathsend_close_once(stream: HTTPStream, zero_copy: bool) -> None:
     await stream.app_send({"type": "http.response.start", "status": 200, "headers": []})
     await stream.app_send({"type": "http.response.pathsend", "path": str(path)})
     await stream.app_send(None)
-    assert stream.send.await_args_list == [
+    assert as_async_mock(stream.send).await_args_list == [
         call(Response(stream_id=1, headers=[], status_code=200)),
         (
             call(ZeroCopySend(stream_id=1, file=ANY))
@@ -645,7 +650,9 @@ async def test_pathsend_close_once(stream: HTTPStream, zero_copy: bool) -> None:
         call(EndBody(stream_id=1)),
         call(StreamClosed(stream_id=1)),
     ]
-    stream.config.log.access.assert_awaited_once_with(stream.scope, stream.response, ANY)
+    as_async_mock(stream.config.log.access).assert_awaited_once_with(
+        stream.scope, stream.response, ANY
+    )
 
 
 @pytest.mark.asyncio

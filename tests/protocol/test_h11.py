@@ -35,7 +35,7 @@ from hypercorn.typing import ConnectionState, Event as IOEvent
 BASIC_HEADERS = [("Host", "hypercorn"), ("Connection", "close")]
 
 
-@pytest_asyncio.fixture(name="protocol")  # type: ignore[untyped-decorator]
+@pytest_asyncio.fixture(name="protocol")
 async def _protocol(monkeypatch: MonkeyPatch) -> H11Protocol:
     monkeypatch.setattr(HTTPStream, "handle", AsyncMock())
     context = Mock()

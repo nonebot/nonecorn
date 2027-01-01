@@ -13,7 +13,10 @@ from _pytest.monkeypatch import MonkeyPatch
 import hypercorn.config
 from hypercorn.config import Config
 
-ADDRESS_OPTION = socket.SO_EXCLUSIVEADDRUSE if sys.platform == "win32" else socket.SO_REUSEADDR
+if sys.platform == "win32":
+    ADDRESS_OPTION = socket.SO_EXCLUSIVEADDRUSE
+else:
+    ADDRESS_OPTION = socket.SO_REUSEADDR
 
 access_log_format = "bob"
 h11_max_incomplete_size = 4
@@ -259,8 +262,9 @@ def test_create_sockets_ip(
     sock.set_inheritable.assert_called_with(True)  # type: ignore
 
 
-@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets unavailable")
 def test_create_sockets_unix(monkeypatch: MonkeyPatch) -> None:
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix sockets unavailable")
     mock_socket = Mock()
     monkeypatch.setattr(socket, "socket", mock_socket)
     monkeypatch.setattr(os, "chown", Mock(), raising=False)

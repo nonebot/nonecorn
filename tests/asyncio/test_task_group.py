@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -46,10 +47,10 @@ async def test_http_disconnect_wakes_blocked_upload(http_scope: HTTPScope) -> No
             ASGIWrapper(app),
             Config.from_mapping(max_app_queue_size=1),
             http_scope,
-            asyncio.Queue().put,
+            AsyncMock(),
         )
         await put({"type": "http.request", "body": b"x", "more_body": True})
-        blocked = asyncio.create_task(
+        blocked = asyncio.ensure_future(
             put({"type": "http.request", "body": b"y", "more_body": True})
         )
         await asyncio.sleep(0)

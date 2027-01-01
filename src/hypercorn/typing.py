@@ -147,8 +147,8 @@ class WebsocketConnectEvent(TypedDict):
 
 class WebsocketAcceptEvent(TypedDict):
     type: Literal["websocket.accept"]
-    subprotocol: str | None
-    headers: Iterable[tuple[bytes, bytes]]
+    subprotocol: NotRequired[str | None]
+    headers: NotRequired[Iterable[tuple[bytes, bytes]]]
 
 
 class WebsocketReceiveEvent(TypedDict):

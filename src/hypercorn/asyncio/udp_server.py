@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import TYPE_CHECKING, IO, Optional
+from typing import IO, Optional, TYPE_CHECKING
 
 from .task_group import TaskGroup
 from .worker_context import WorkerContext
@@ -37,9 +37,9 @@ class UDPServer(asyncio.DatagramProtocol):
     def connection_made(self, transport: asyncio.DatagramTransport) -> None:  # type: ignore
         self.transport = transport
 
-    def datagram_received(self, data: bytes, address: tuple[bytes, str]) -> None:
+    def datagram_received(self, data: bytes, address: tuple[str, int]) -> None:
         try:
-            self.protocol_queue.put_nowait(RawData(data=data, address=address))  # type: ignore
+            self.protocol_queue.put_nowait(RawData(data=data, address=address))
         except asyncio.QueueFull:
             pass  # Just throw the data away, is UDP
 
@@ -71,18 +71,23 @@ class UDPServer(asyncio.DatagramProtocol):
             await self.zerocopysend(event.file, event.offset, event.count)
 
     async def zerocopysend(
-        self, file: IO[bytes], offset: int = 0, count: Optional[int] = None
+        self, file: IO[bytes], offset: int | None = 0, count: Optional[int] = None
     ) -> None:
         if offset is None:
             offset = os.lseek(file.fileno(), 0, os.SEEK_CUR)
         if count is None:
             count = os.stat(file.fileno()).st_size - offset
-        try:
-            await self.loop.sendfile(self.transport, file, offset, count)
-        except (NotImplementedError, AttributeError):
-            os.sendfile(
-                self.transport.get_extra_info("socket").fileno(),
-                file.fileno(),
-                offset,
-                count,
-            )
+        if isinstance(self.transport, asyncio.WriteTransport):
+            try:
+                await self.loop.sendfile(self.transport, file, offset, count)
+                return
+            except (NotImplementedError, AttributeError):
+                pass
+        if self.transport is None or not hasattr(os, "sendfile"):
+            raise NotImplementedError("Datagram transport does not support sendfile")
+        os.sendfile(
+            self.transport.get_extra_info("socket").fileno(),
+            file.fileno(),
+            offset,
+            count,
+        )

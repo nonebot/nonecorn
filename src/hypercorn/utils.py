@@ -224,7 +224,7 @@ def repr_socket_addr(family: int, address: tuple) -> str:
         return f"{address[0]}:{address[1]}"
     elif family == socket.AF_INET6:
         return f"[{address[0]}]:{address[1]}"
-    elif family == socket.AF_UNIX:
+    elif hasattr(socket, "AF_UNIX") and family == socket.AF_UNIX:
         return f"unix:{address}"
     else:
         return f"{address}"

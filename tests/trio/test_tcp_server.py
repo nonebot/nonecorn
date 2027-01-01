@@ -32,6 +32,7 @@ from ..helpers import (
 @pytest.mark.parametrize("mode", ["timeout", "shutdown", "connect"])
 async def test_http2_idle_close(mode: str) -> None:
     client_stream, server_stream = trio.testing.memory_stream_pair()
+    server_stream = cast("trio.SSLStream[trio.SocketStream]", server_stream)
     server_stream.socket = MockSocket()
     config = Config.from_mapping(keep_alive_timeout=10 if mode == "shutdown" else 0.1)
     server = TCPServer(
@@ -39,7 +40,7 @@ async def test_http2_idle_close(mode: str) -> None:
         config,
         WorkerContext(None),
         {},
-        cast("trio.SSLStream[trio.SocketStream]", server_stream),
+        server_stream,
     )
     with trio.fail_after(2):
         async with trio.open_nursery() as nursery:

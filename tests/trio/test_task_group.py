@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import cast
 from unittest.mock import AsyncMock
 
@@ -11,7 +10,7 @@ import trio.testing
 from hypercorn.app_wrappers import ASGIWrapper
 from hypercorn.config import Config
 from hypercorn.trio.task_group import TaskGroup
-from hypercorn.typing import HTTPScope, Scope, WebsocketScope
+from hypercorn.typing import ASGIReceiveCallable, ASGISendCallable, HTTPScope, Scope, WebsocketScope
 
 
 @pytest.mark.trio
@@ -21,7 +20,7 @@ async def test_http_disconnect(http_scope: HTTPScope, blocked_upload: bool) -> N
     sent = trio.Event()
     received = []
 
-    async def app(scope: Scope, receive: Callable, send: Callable) -> None:
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
         if blocked_upload:
             await ready.wait()
         received.extend([await receive(), await receive()])
@@ -53,7 +52,7 @@ async def test_websocket_full_queue(exit_early: bool) -> None:
     release = trio.Event()
     received = []
 
-    async def app(scope: Scope, receive: Callable, send: Callable) -> None:
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
         await release.wait()
         if not exit_early:
             received.extend([await receive(), await receive()])
@@ -83,12 +82,12 @@ async def test_websocket_full_queue(exit_early: bool) -> None:
 @pytest.mark.trio
 async def test_repeated_disconnect_yields(http_scope: HTTPScope) -> None:
     other_ran = trio.Event()
-    progress = []
+    progress: list[bool] = []
 
     async def other() -> None:
         other_ran.set()
 
-    async def app(scope: Scope, receive: Callable, send: Callable) -> None:
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
         await receive()
         tasks.spawn(other)
         for _ in range(256):

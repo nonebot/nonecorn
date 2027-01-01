@@ -91,6 +91,8 @@ def gunicorn(
 
 
 def test_worker_lifecycle(worker: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Gunicorn requires POSIX")
     monkeypatch.chdir(tmp_path)
     log = Path("server.log")
     Path("gunicorn.conf.py").write_text(
@@ -174,9 +176,9 @@ def test_h2c_upgrade(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     args = ("--max-requests", "0")
+    if sys.platform == "win32":
+        pytest.skip("Gunicorn requires POSIX")
     if mode is not None:
-        if sys.platform == "win32":
-            pytest.skip("Gunicorn requires POSIX")
         config = pytest.importorskip("gunicorn.config")
         if "http2_cleartext" not in config.Config().settings:
             pytest.skip("Gunicorn lacks http2_cleartext")

@@ -5,6 +5,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
+from typing import Any, TYPE_CHECKING
 from unittest.mock import AsyncMock, call, Mock
 
 import pytest
@@ -12,10 +13,14 @@ import pytest
 from hypercorn.typing import HTTPScope
 from hypercorn.utils import wrap_app
 
-if sys.platform == "win32":
+if TYPE_CHECKING:
+    import gunicorn.config as gunicorn
+elif sys.platform == "win32":
     pytest.skip("Gunicorn requires POSIX", allow_module_level=True)
 else:
     gunicorn = pytest.importorskip("gunicorn.config")
+
+if TYPE_CHECKING or sys.platform != "win32":
     from gunicorn.app.wsgiapp import WSGIApplication
 
     from hypercorn.workers import _register_settings, _worker_config
@@ -27,6 +32,8 @@ def test_registration() -> None:
     before = list(gunicorn.KNOWN_SETTINGS)
     _register_settings()
     assert gunicorn.KNOWN_SETTINGS == before
+    for name in ("http_protocols", "http2_cleartext"):
+        assert sum(setting.name == name for setting in before) <= 1
     cfg = gunicorn.Config()
     args = cfg.parser().parse_args(
         ["--read_timeout", "5", "--no-include-server-header", "--server-names", "example.org"]
@@ -81,6 +88,34 @@ def test_worker_settings() -> None:
     config = _worker_config(cfg, {})
     assert config.logconfig is None
     assert config.logconfig_dict == {"version": 1}
+
+
+@pytest.mark.parametrize("as_overrides", [False, True])
+def test_worker_config_isolation(as_overrides: bool) -> None:
+    cfg = gunicorn.Config()
+    settings: dict[str, Any] = {
+        "server_names": ["example.org"],
+        "alpn_protocols": ["h2"],
+        "alt_svc_headers": ['h3=":443"'],
+        "logconfig_dict": {"version": 1, "root": {"handlers": ["console"]}, "stream": sys.stderr},
+    }
+    if not as_overrides:
+        for name, value in settings.items():
+            cfg.set(name, value)
+    overrides = settings if as_overrides else {}
+    first = _worker_config(cfg, overrides)
+    second = _worker_config(cfg, overrides)
+    for name in ("server_names", "alpn_protocols", "alt_svc_headers"):
+        getattr(first, name).clear()
+        assert getattr(second, name) == settings[name]
+        assert getattr(second, name)
+        if not as_overrides:
+            assert getattr(cfg, name) == settings[name]
+    assert first.logconfig_dict is not None and second.logconfig_dict is not None
+    assert first.logconfig_dict["stream"] is sys.stderr
+    first.logconfig_dict["root"]["handlers"].clear()
+    assert second.logconfig_dict["root"]["handlers"] == ["console"]
+    assert settings["logconfig_dict"]["root"]["handlers"] == ["console"]
 
 
 def test_tls_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,6 +190,31 @@ def test_protocol_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> Non
     assert _worker_config(cfg, {}).alpn_protocols == ["h2"]
 
 
+@pytest.mark.parametrize(
+    "name,value,alpn",
+    [
+        ("http_protocols", "h1", ["http/1.1"]),
+        ("http2_cleartext", "off", ["h2", "http/1.1"]),
+        ("http2_cleartext", False, ["h2", "http/1.1"]),
+    ],
+)
+def test_programmatic_protocol_defaults(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str | bool, alpn: list[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    monkeypatch.delenv("GUNICORN_CMD_ARGS", raising=False)
+    cfg = gunicorn.Config()
+    if name not in cfg.settings:
+        pytest.skip(f"Gunicorn lacks {name}")
+    cfg.set(name, value)
+    config = _worker_config(cfg, {})
+    assert config.alpn_protocols == alpn
+    assert config.http2_cleartext == "off"
+    other = _worker_config(gunicorn.Config(), {})
+    assert other.alpn_protocols == ["h2", "http/1.1"]
+    assert other.http2_cleartext == "both"
+
+
 @pytest.mark.parametrize("env", [False, True])
 @pytest.mark.parametrize(
     "name,args",
@@ -171,6 +231,10 @@ def test_abbreviated_protocol_options(
     monkeypatch.setattr(sys, "argv", ["gunicorn", "app:app", *([] if env else args)])
     monkeypatch.setenv("GUNICORN_CMD_ARGS", " ".join(args) if env else "")
     cfg = gunicorn.Config()
+    # Simulate an ordinary -k invocation where Gunicorn built its settings
+    # before importing the worker, so only the original arguments are available.
+    native = getattr(gunicorn, "HTTPProtocols" if name == "http_protocols" else "HTTP2Cleartext")
+    cfg.settings[name] = native()
     parsed = cfg.parser().parse_args(cfg.get_cmd_args_from_env() if env else sys.argv[1:])
     assert getattr(parsed, name) is not None
     cfg.set(name, getattr(parsed, name))
@@ -235,7 +299,7 @@ async def test_header_map(http_scope: HTTPScope) -> None:
         wsgi_refuse_underscore_headers=config.wsgi_refuse_underscore_headers,
     )
     send = AsyncMock()
-    http_scope["headers"].append((b"x_test", b"test"))
+    http_scope["headers"] = [*http_scope["headers"], (b"x_test", b"test")]
     await app(http_scope, AsyncMock(), send, Mock(), Mock())
     assert send.call_args_list[0] == call(
         {"type": "http.response.start", "status": 400, "headers": []}

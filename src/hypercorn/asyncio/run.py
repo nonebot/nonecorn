@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import platform
 import signal
 import ssl
+import sys
 from collections.abc import Awaitable, Callable
 from functools import partial
 from multiprocessing.synchronize import Event as EventType
@@ -30,14 +30,12 @@ from ..utils import (
     ShutdownError,
 )
 
+if sys.platform == "win32":
+    from socket import fromshare
 
-def _share_socket(sock: socket) -> socket:
-    # Windows requires the socket be explicitly shared across
-    # multiple workers (processes).
-    from socket import fromshare  # type: ignore
-
-    sock_data = sock.share(getpid())  # type: ignore
-    return fromshare(sock_data)
+    def _share_socket(sock: socket) -> socket:
+        # Windows requires explicit socket sharing between worker processes.
+        return fromshare(sock.share(getpid()))
 
 
 async def worker_serve(
@@ -172,7 +170,7 @@ async def _create_servers(
 
     servers: list[asyncio.Server | KTLSListener] = []
     for sock in sockets.secure_sockets:
-        if config.workers > 1 and platform.system() == "Windows":
+        if sys.platform == "win32" and config.workers > 1:
             sock = _share_socket(sock)
 
         if use_ktls and ssl_context is not None and sock.family in (AF_INET, AF_INET6):
@@ -197,7 +195,7 @@ async def _create_servers(
         await config.log.info(f"Running on https://{bind} (CTRL + C to quit)")
 
     for sock in sockets.insecure_sockets:
-        if config.workers > 1 and platform.system() == "Windows":
+        if sys.platform == "win32" and config.workers > 1:
             sock = _share_socket(sock)
 
         servers.append(
@@ -208,7 +206,7 @@ async def _create_servers(
 
     transports: list[asyncio.DatagramTransport] = []
     for sock in sockets.quic_sockets:
-        if config.workers > 1 and platform.system() == "Windows":
+        if sys.platform == "win32" and config.workers > 1:
             sock = _share_socket(sock)
 
         transport, protocol = await loop.create_datagram_endpoint(
@@ -236,8 +234,8 @@ def asyncio_worker(
     if shutdown_event is not None:
         shutdown_trigger = partial(check_multiprocess_shutdown_event, shutdown_event, asyncio.sleep)
 
-    if config.workers > 1 and platform.system() == "Windows":
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())  # type: ignore
+    if sys.platform == "win32" and config.workers > 1:
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
     _run(
         partial(worker_serve, app, config, sockets=sockets),

@@ -29,6 +29,8 @@ class StatsdLogger(Logger):
             host, port = address.rsplit(":", 1)
             self.address = (host.strip("[]"), int(port))
         elif address:
+            if not hasattr(socket, "AF_UNIX"):
+                raise ValueError("Unix sockets are unavailable on this platform")
             # uvloop's datagram transport only accepts IP endpoints.
             self.address = address.removeprefix("unix://").removeprefix("unix:")
             self.unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)

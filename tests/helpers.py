@@ -5,6 +5,7 @@ from copy import deepcopy
 from json import dumps, loads
 from socket import AF_INET
 from typing import cast
+from unittest.mock import AsyncMock
 
 from h2.connection import H2Connection
 from h2.events import ConnectionTerminated, SettingsAcknowledged, StreamEnded, StreamReset
@@ -50,11 +51,16 @@ async def streaming_framework(
             await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
 
+def as_async_mock(callback: object) -> AsyncMock:
+    assert isinstance(callback, AsyncMock)
+    return callback
+
+
 async def assert_http2_idle_close(
     mode: str,
     context: WorkerContext,
     send: Callable[[bytes], Awaitable[None]],
-    receive: Callable[[], Awaitable[bytes]],
+    receive: Callable[[], Awaitable[bytes | bytearray]],
 ) -> None:
     client = H2Connection()
     client.initiate_connection()
@@ -133,13 +139,10 @@ async def echo_framework(
     input_scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable
 ) -> None:
     input_scope = cast(WWWScope, input_scope)
-    scope = deepcopy(input_scope)
-    scope["query_string"] = scope["query_string"].decode()  # type: ignore
-    scope["raw_path"] = scope["raw_path"].decode()  # type: ignore
-    scope["headers"] = [
-        (name.decode(), value.decode())
-        for name, value in scope["headers"]  # type: ignore
-    ]
+    scope = dict(deepcopy(input_scope))
+    scope["query_string"] = input_scope["query_string"].decode()
+    scope["raw_path"] = input_scope["raw_path"].decode()
+    scope["headers"] = [(name.decode(), value.decode()) for name, value in input_scope["headers"]]
 
     body = bytearray()
     while True:
@@ -161,7 +164,7 @@ async def echo_framework(
                 await send({"type": "http.response.body", "body": response, "more_body": False})
                 break
         elif event["type"] == "websocket.connect":
-            await send({"type": "websocket.accept"})  # type: ignore
+            await send({"type": "websocket.accept"})
         elif event["type"] == "websocket.receive":
             await send({"type": "websocket.send", "text": event["text"], "bytes": event["bytes"]})
 
@@ -183,7 +186,7 @@ async def sanity_framework(
 ) -> None:
     body = b""
     if scope["type"] == "websocket":
-        await send({"type": "websocket.accept"})  # type: ignore
+        await send({"type": "websocket.accept"})
 
     while True:
         event = await receive()
