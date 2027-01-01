@@ -57,7 +57,7 @@ setup(
     py_modules=["hypercorn"],
     install_requires=INSTALL_REQUIRES,
     extras_require={
-        "h3": ["aioquic >= 1.2.0, < 2"],
+        "h3": ["aioquic >= 1.10.0, < 2"],
         "tests": TESTS_REQUIRE,
         "trio": ["trio >= 0.11.0"],
         "uvloop": ["uvloop"],

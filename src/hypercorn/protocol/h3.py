@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
-from aioquic.h3 import events as h3_events
-from aioquic.h3.connection import ErrorCode, H3Connection
-from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.h3.connection import H3Connection
+from aioquic.h3.events import DataReceived, HeadersReceived, ResetReceived, StopReceived
 from aioquic.h3.exceptions import NoAvailablePushIDError
 from aioquic.quic.connection import QuicConnection
-from aioquic.quic.events import QuicEvent, StopSendingReceived
+from aioquic.quic.events import QuicEvent
 
 from .events import (
     Body,
@@ -28,9 +27,6 @@ from ..config import Config
 from ..typing import AppWrapper, ConnectionState, TaskGroup, WorkerContext
 from ..utils import filter_pseudo_headers
 
-# Older aioquic versions expose STOP_SENDING only at the QUIC layer.
-StopReceived = getattr(h3_events, "StopReceived", StopSendingReceived)
-
 
 class H3Protocol:
     def __init__(
@@ -44,24 +40,22 @@ class H3Protocol:
         server: tuple[str, int] | None,
         quic: QuicConnection,
         send: Callable[[], Awaitable[None]],
+        tls: dict | None = None,
     ) -> None:
         self.app = app
         self.client = client
         self.config = config
         self.context = context
-        self.quic = quic
         self.connection = H3Connection(quic)
         self.send = send
         self.server = server
         self.streams: dict[int, HTTPStream | WSStream] = {}
         self.task_group = task_group
         self.state = state
+        self.tls = tls
 
     async def handle(self, quic_event: QuicEvent) -> None:
-        events = self.connection.handle_event(quic_event)
-        if isinstance(quic_event, StopReceived):
-            await self.stream_send(StreamClosed(quic_event.stream_id))
-        for event in events:
+        for event in self.connection.handle_event(quic_event):
             match event:
                 case DataReceived():
                     stream = self.streams.get(event.stream_id)
@@ -81,7 +75,8 @@ class H3Protocol:
                         await self._create_stream(event)
                     if event.stream_ended and event.stream_id in self.streams:
                         await self.streams[event.stream_id].handle(EndBody(event.stream_id))
-                case StopReceived():
+                case ResetReceived() | StopReceived():
+                    # A peer can reset an upload without also stopping the response.
                     await self.stream_send(StreamClosed(event.stream_id))
 
     async def stream_send(self, event: StreamEvent) -> None:
@@ -108,11 +103,9 @@ class H3Protocol:
             case StreamClosed():
                 if event.stream_id not in self.streams:
                     return
-                await self._close_stream(event.stream_id, abort=event.abort)
+                await self._close_stream(event.stream_id)
                 if not self.streams and self.context.terminated.is_set():
-                    send_goaway = getattr(self.connection, "send_goaway", None)
-                    if send_goaway is not None:
-                        send_goaway()
+                    self.connection.send_goaway()
                 await self.send()
             case TrailerHeadersSend():
                 self.connection.send_headers(event.stream_id, event.headers, event.end_stream)
@@ -160,6 +153,7 @@ class H3Protocol:
                 self.server,
                 self.stream_send,
                 request.stream_id,
+                self.tls,
             )
         else:
             self.streams[request.stream_id] = HTTPStream(
@@ -172,6 +166,7 @@ class H3Protocol:
                 self.server,
                 self.stream_send,
                 request.stream_id,
+                self.tls,
             )
 
         await self.streams[request.stream_id].handle(
@@ -182,6 +177,7 @@ class H3Protocol:
                 method=method.decode("latin-1"),
                 raw_path=raw_path,
                 state=self.state,
+                end_stream=request.stream_ended,
             )
         )
         await self.context.mark_request()
@@ -213,14 +209,8 @@ class H3Protocol:
             await self._close_stream(stream_id)
         await self.send()
 
-    async def _close_stream(self, stream_id: int, *, abort: bool = False) -> None:
+    async def _close_stream(self, stream_id: int) -> None:
         stream = self.streams.pop(stream_id, None)
         if stream is not None:
-            # aioquic 1.9+ can terminate the remaining direction of a request.
-            terminate = getattr(self.connection, "terminate_request", None)
-            if terminate is not None:
-                terminate(stream_id)
-            elif abort:
-                # Older aioquic has already queued our FIN with the Close frame.
-                self.quic.stop_stream(stream_id, ErrorCode.H3_REQUEST_CANCELLED)
+            self.connection.terminate_request(stream_id)
             await stream.handle(StreamClosed(stream_id=stream_id))

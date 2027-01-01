@@ -10,6 +10,7 @@ from h2.errors import ErrorCodes
 from h2.events import (
     ConnectionTerminated,
     DataReceived,
+    InformationalResponseReceived,
     RemoteSettingsChanged,
     ResponseReceived,
     StreamEnded,
@@ -922,6 +923,72 @@ async def test_eager_trailers_only_keeps_upload_window_open(window: int) -> None
         assert not protocol._stream_credit and not protocol._pending_windows
         assert not any(isinstance(frame, StreamReset) for frame in received)
         await protocol.handle(Closed())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end_stream", [False, True])
+async def test_informational_before_final_response(end_stream: bool) -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    client.send_headers(
+        1,
+        [
+            (":method", "POST"),
+            (":path", "/"),
+            (":authority", "test"),
+            (":scheme", "https"),
+            ("expect", "100-continue"),
+        ],
+        end_stream=end_stream,
+    )
+    received = []
+
+    async def send(event: Event) -> None:
+        if isinstance(event, RawData):
+            received.extend(client.receive_data(event.data))
+
+    put = AsyncMock()
+    group = Mock(spawn_app=AsyncMock(return_value=put))
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        group,
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        send,
+    )
+    await protocol.handle(RawData(client.data_to_send()))
+    interim = [frame for frame in received if isinstance(frame, InformationalResponseReceived)]
+    if end_stream:
+        assert not interim
+    else:
+        assert [frame.headers[0] for frame in interim] == [(b":status", b"100")]
+        client.send_data(1, b"upload", end_stream=True)
+        async with asyncio.TaskGroup() as delivery:
+            group.spawn.side_effect = lambda func, *args: delivery.create_task(func(*args))
+            await protocol.handle(RawData(client.data_to_send()))
+        put.assert_any_await({"type": "http.request", "body": b"upload", "more_body": True})
+    received.clear()
+    stream = protocol.streams[1]
+    await stream.app_send({"type": "http.response.informational", "status": 100})
+    await stream.app_send({"type": "http.response.informational", "status": 102})
+    await stream.app_send({"type": "http.response.early_hint", "links": [b"</a>"]})
+    await stream.app_send({"type": "http.response.start", "status": 200, "headers": []})
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        sender = tasks.create_task(protocol.send_task())
+        await stream.app_send({"type": "http.response.body", "body": b"ok", "more_body": False})
+        sender.cancel()
+    assert isinstance(received[0], InformationalResponseReceived)
+    assert received[0].headers[0] == (b":status", b"102")
+    assert isinstance(received[1], InformationalResponseReceived)
+    assert received[1].headers[:2] == [(b":status", b"103"), (b"link", b"</a>")]
+    assert isinstance(received[2], ResponseReceived)
+    assert received[2].headers[0] == (b":status", b"200")
+    assert isinstance(received[3], DataReceived) and received[3].data == b"ok"
+    assert isinstance(received[-1], StreamEnded)
 
 
 @pytest.mark.asyncio

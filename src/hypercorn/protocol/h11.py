@@ -29,12 +29,10 @@ from ..utils import split_list_header
 
 
 class SendfileData:
-    def __init__(self, file, offset, count):
-        self.file = file
-        self.offset = offset
+    def __init__(self, count: int) -> None:
         self.count = count
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.count
 
 
@@ -90,7 +88,7 @@ class H11WSConnection:
     def start_next_cycle(self) -> None:
         pass
 
-    def send_with_data_passthrough(self, event) -> list[bytes] | None:
+    def send_with_data_passthrough(self, event: h11.Data) -> list[bytes] | None:
         return self.h11_connection.send_with_data_passthrough(event)
 
 
@@ -107,6 +105,7 @@ class H11Protocol:
         server: tuple[str, int] | None,
         send: Callable[[Event], Awaitable[None]],
         tls: dict | None = None,
+        ktls_tx: bool = False,
     ) -> None:
         self.app = app
         self.can_read = context.event_class()
@@ -121,6 +120,7 @@ class H11Protocol:
         self.server = server
         self.ssl = ssl
         self.tls = tls
+        self.ktls_tx = ktls_tx
         self.stream: HTTPStream | WSStream | None = None
         self.stream_id = 1
         self._closed = False
@@ -152,23 +152,7 @@ class H11Protocol:
             case Data():
                 await self.send(RawData(data=event.data))
             case StreamZeroCopySend():
-                if event.offset is None:
-                    offset = os.lseek(event.file, 0, os.SEEK_CUR)
-                else:
-                    offset = event.offset
-                if event.count is None:
-                    count = os.stat(event.file).st_size - offset
-                else:
-                    count = event.count
-                with os.fdopen(os.dup(event.file), "rb") as file:
-                    event_ = SendfileData(file, offset, count)
-                    for data in self.connection.send_with_data_passthrough(h11.Data(data=event_)):
-                        if isinstance(data, SendfileData):
-                            await self.send(
-                                ZeroCopySend(file=data.file, offset=data.offset, count=data.count)
-                            )
-                        else:
-                            await self.send(RawData(data=data))
+                await self._send_file(event)
             case EndBody() | TrailerHeadersSend():
                 await self._send_h11_event(h11.EndOfMessage(headers=event.headers))
                 if event.stream_id == self.stream_id:
@@ -177,7 +161,13 @@ class H11Protocol:
                 if event.data:
                     await self.send(RawData(data=event.data))
             case InformationalResponse():
-                pass  # Ignore for HTTP/1
+                waiting = self.connection.they_are_waiting_for_100_continue
+                if event.status_code == 100 and not waiting:
+                    return  # Already sent automatically, or the upload has begun.
+                if event.status_code != 100 and waiting:
+                    # h11 clears the expectation on *any* 1xx, including an eager 103.
+                    await self._send_informational(100, [])
+                await self._send_informational(event.status_code, event.headers)
             case Response():
                 if event.status_code >= 200:
                     headers = list(chain(event.headers, self.config.response_headers("h11")))
@@ -191,25 +181,26 @@ class H11Protocol:
                         )
                     )
                 else:
-                    await self._send_h11_event(
-                        h11.InformationalResponse(
-                            headers=list(chain(event.headers, self.config.response_headers("h11"))),
-                            status_code=event.status_code,
-                            reason=event.reason.encode("ascii"),
-                        )
-                    )
+                    await self._send_informational(event.status_code, event.headers, event.reason)
             case StreamClosed():
                 await self._close_stream()
                 await self._maybe_recycle()
 
+    async def _send_informational(
+        self, status: int, headers: list[tuple[bytes, bytes]], reason: str = ""
+    ) -> None:
+        await self._send_h11_event(
+            h11.InformationalResponse(
+                status_code=status,
+                headers=headers + self.config.response_headers("h11"),
+                reason=reason.encode("ascii"),
+            )
+        )
+
     async def _handle_events(self) -> None:
         while not self._closed:
             if self.connection.they_are_waiting_for_100_continue:
-                await self._send_h11_event(
-                    h11.InformationalResponse(
-                        status_code=100, headers=self.config.response_headers("h11")
-                    )
-                )
+                await self._send_informational(100, [])
 
             try:
                 event = self.connection.next_event()
@@ -270,6 +261,7 @@ class H11Protocol:
                 self.stream_send,
                 self.stream_id,
                 self.tls,
+                self.ktls_tx,
             )
             self.connection = H11WSConnection(cast(h11.Connection, self.connection), self.stream_id)
         else:
@@ -284,6 +276,7 @@ class H11Protocol:
                 self.stream_send,
                 self.stream_id,
                 self.tls,
+                self.ktls_tx,
             )
 
         if self.config.h11_pass_raw_headers:
@@ -304,11 +297,42 @@ class H11Protocol:
         self.keep_alive_requests += 1
         await self.context.mark_request()
 
+    async def _send_file(self, event: StreamZeroCopySend) -> None:
+        position = os.lseek(event.file, 0, os.SEEK_CUR)
+        offset = position if event.offset is None else event.offset
+        if offset < 0 or (event.count is not None and event.count < 0):
+            raise ValueError("offset and count must be non-negative")
+
+        # h11 accounts for Content-Length or emits the chunk header before any
+        # file bytes are written. Only promise bytes available at this offset.
+        available = max(0, os.fstat(event.file).st_size - offset)
+        count = available if event.count is None else min(event.count, available)
+        if count == 0:
+            return
+
+        with os.fdopen(os.dup(event.file), "rb", buffering=0) as file:
+            # h11's passthrough API accepts a sized placeholder despite the bytes annotation.
+            placeholder = cast(bytes, SendfileData(count))
+            try:
+                parts = self.connection.send_with_data_passthrough(h11.Data(data=placeholder))
+                for part in parts or []:
+                    if part is placeholder:
+                        await self.send(ZeroCopySend(file, offset, count))
+                    else:
+                        await self.send(RawData(data=part))
+            except h11.LocalProtocolError:
+                await self._close_connection()
+                raise
+            finally:
+                # loop.sendfile updates the position shared by dup and the app's fd.
+                file.seek(position)
+
     async def _send_h11_event(self, event: H11SendableEvent) -> None:
         try:
             data = self.connection.send(event)
         except h11.LocalProtocolError:
             if self.connection.their_state != h11.ERROR:
+                await self._close_connection()
                 raise
         else:
             await self.send(RawData(data=data))

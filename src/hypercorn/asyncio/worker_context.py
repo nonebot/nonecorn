@@ -71,6 +71,10 @@ class WorkerContext:
         self.terminated = self.event_class()
 
     @staticmethod
+    async def run_sync[T](func: Callable[[], T]) -> T:
+        return await asyncio.to_thread(func)
+
+    @staticmethod
     def can_sendfile(ssl: bool) -> bool:
         return can_sendfile(asyncio.get_running_loop(), ssl)
 

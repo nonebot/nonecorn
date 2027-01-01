@@ -219,7 +219,9 @@ class H2Protocol:
         self.task_group.spawn(self.send_task)
         if headers is not None:
             await self.send(Updated(idle=False))
-            event = h2.events.RequestReceived(stream_id=1, headers=headers)
+            event = h2.events.RequestReceived(
+                stream_id=1, headers=headers, stream_ended=h2.events.StreamEnded(stream_id=1)
+            )
             await self._create_stream(event)
             await self._end_input(event.stream_id)
 
@@ -642,6 +644,7 @@ class H2Protocol:
             method=method.decode("latin-1"),
             raw_path=raw_path,
             state=self.connection_state,
+            end_stream=request.stream_ended is not None,
         )
         if self.config.max_app_queue_size == 0 and method == b"CONNECT":
             # Trio's unbuffered channel can block even on websocket.connect.
@@ -669,7 +672,11 @@ class H2Protocol:
             # push on a push promises request.
             pass
         else:
-            event = h2.events.RequestReceived(stream_id=push_stream_id, headers=request_headers)
+            event = h2.events.RequestReceived(
+                stream_id=push_stream_id,
+                headers=request_headers,
+                stream_ended=h2.events.StreamEnded(stream_id=push_stream_id),
+            )
             await self._create_stream(event)
             await self._end_input(event.stream_id)
 

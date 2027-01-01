@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Awaitable, Callable
 from functools import wraps
 
@@ -72,8 +73,12 @@ class WorkerContext:
         self.terminated = self.event_class()
 
     @staticmethod
+    async def run_sync[T](func: Callable[[], T]) -> T:
+        return await trio.to_thread.run_sync(func)
+
+    @staticmethod
     def can_sendfile(ssl: bool) -> bool:
-        return False
+        return not ssl and hasattr(os, "sendfile")
 
     async def mark_request(self) -> None:
         if self.max_requests is None:

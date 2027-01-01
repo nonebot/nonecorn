@@ -169,13 +169,50 @@ def test_ssl_context_uses_final_certfile() -> None:
     assert config.cert_pem == Path(config.certfile).read_text(encoding="ascii")
 
 
+@pytest.mark.parametrize("mode", [ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED])
+def test_quic_rejects_client_auth_before_binding(
+    mode: ssl.VerifyMode, monkeypatch: MonkeyPatch
+) -> None:
+    config = Config.from_mapping(
+        certfile="tests/assets/cert.pem",
+        keyfile="tests/assets/key.pem",
+        ca_certs="tests/assets/cert.pem",
+        verify_mode=mode,
+        quic_bind="127.0.0.1:4433",
+    )
+    bind = Mock(return_value=[])
+    monkeypatch.setattr(config, "_create_sockets", bind)
+    with pytest.raises(ValueError, match=rf"HTTP/3 .*verify_mode={mode.name}"):
+        config.create_sockets()
+    bind.assert_not_called()
+
+    config.quic_bind = []
+    config.create_sockets()
+    assert config.create_ssl_context().verify_mode == mode
+
+
+@pytest.mark.parametrize("mode", [None, ssl.CERT_NONE])
+def test_quic_allows_server_only_tls(mode: ssl.VerifyMode | None) -> None:
+    config = Config.from_mapping(
+        bind=[],
+        certfile="tests/assets/cert.pem",
+        keyfile="tests/assets/key.pem",
+        ca_certs="tests/assets/cert.pem",
+        verify_mode=mode,
+        quic_bind="127.0.0.1:0",
+    )
+    sockets = config.create_sockets()
+    with sockets.quic_sockets[0] as sock:
+        assert sock.type == socket.SOCK_DGRAM
+
+
 def test_ssl_context_excludes_private_key(tmp_path: Path) -> None:
     config = Config()
     assert config.cert_pem is None
     cert = Path("tests/assets/cert.pem").read_text(encoding="ascii")
     key = Path("tests/assets/key.pem").read_text(encoding="ascii")
     combined = tmp_path / "combined.pem"
-    combined.write_text(cert + key, encoding="ascii")
+    combined.write_text(cert + cert + key, encoding="ascii")
     config.certfile = config.keyfile = str(combined)
     config.create_ssl_context()
     assert config.cert_pem == cert

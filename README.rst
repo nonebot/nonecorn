@@ -20,11 +20,11 @@ Gunicorn. Hypercorn supports HTTP/1, HTTP/2, WebSockets (over HTTP/1
 and HTTP/2), ASGI, and WSGI specifications. Hypercorn can utilise
 asyncio, uvloop, or trio worker types.
 
-Hypercorn can optionally serve the current draft of the HTTP/3
-specification using the `aioquic
-<https://github.com/aiortc/aioquic/>`_ library. To enable this install
-the ``h3`` optional extra, ``pip install hypercorn[h3]`` and then
-choose a quic binding e.g. ``hypercorn --quic-bind localhost:4433 ...``.
+HTTP/3 requires `aioquic <https://github.com/aiortc/aioquic/>`_ 1.10.0
+or later in the 1.x series. Install ``pip install nonecorn[h3]`` and
+choose a QUIC binding, e.g. ``hypercorn --quic-bind localhost:4433 ...``.
+Nonecorn retains the ASGI push extension for HTTP/2 and HTTP/3.
+With upstream aioquic 1.10.0, HTTP/3 push requests have no effect.
 
 Hypercorn was initially part of `Quart
 <https://github.com/pgjones/quart>`_ before being separated out into a

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import os
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import Awaitable, Callable, Iterable
 from enum import auto, Enum
 from time import time
 from typing import cast
@@ -24,6 +24,7 @@ from ..typing import (
     ASGIReceiveEvent,
     ASGISendEvent,
     HTTPEarlyHintEvent,
+    HTTPInformationalEvent,
     HTTPResponseBodyEvent,
     HTTPResponsePathsendEvent,
     HTTPResponseStartEvent,
@@ -37,6 +38,7 @@ from ..typing import (
 from ..utils import (
     build_and_validate_headers,
     ClientDisconnectedError,
+    split_list_header,
     suppress_body,
     UnexpectedEventError,
     UnexpectedMessageError,
@@ -45,7 +47,7 @@ from ..utils import (
 )
 
 PUSH_VERSIONS = {"2", "3"}
-EARLY_HINTS_VERSIONS = {"2", "3"}
+INFORMATIONAL_VERSIONS = {"1.1", "2", "3"}
 
 
 class AppState(Enum):
@@ -69,6 +71,7 @@ class HTTPStream:
         send: Callable[[Event], Awaitable[None]],
         stream_id: int,
         tls: dict | None = None,
+        ktls_tx: bool = False,
     ) -> None:
         self.app = app
         self.app_put: Callable[[ASGIReceiveEvent], Awaitable[None]] | None = None
@@ -86,6 +89,8 @@ class HTTPStream:
         self.stream_id = stream_id
         self.task_group = task_group
         self.tls = tls
+        self.ktls_tx = ktls_tx
+        self._expect_continue = False
         self._trailers_only = False
         self._stream_closed_sent = False
         self._disconnect_pending = False
@@ -141,21 +146,33 @@ class HTTPStream:
                 self.scope["extensions"]["http.response.pathsend"] = {}
                 if event.http_version in PUSH_VERSIONS:
                     self.scope["extensions"]["http.response.push"] = {}
-                elif self.context.can_sendfile(self.scheme == "https"):
+                elif self.ktls_tx or self.context.can_sendfile(self.scheme == "https"):
                     self.scope["extensions"]["http.response.zerocopysend"] = {}
                 if self.scheme == "https" and self.tls:
-                    self.scope["extensions"]["tls"] = self.tls
+                    self.scope["extensions"]["tls"] = self.tls.copy()
 
-                if event.http_version in EARLY_HINTS_VERSIONS:
+                if event.http_version in INFORMATIONAL_VERSIONS:
                     self.scope["extensions"]["http.response.early_hint"] = {}
+                    self.scope["extensions"]["http.response.informational"] = {}
 
                 if valid_server_name(self.config, event.headers):
+                    self._expect_continue = self._expects_continue(event)
                     self.app_state = AppState.REQUEST
                     self.app_put = await self.task_group.spawn_app(
                         self.app, self.config, self.scope, self.app_send
                     )
                     if self._disconnect_pending:
                         await self._notify_disconnect()
+                    elif (
+                        self._expect_continue
+                        and event.http_version in {"2", "3"}
+                        and self.app_state == AppState.REQUEST
+                    ):
+                        # An eager app may already have sent 100 or a final response.
+                        # Otherwise the peer can be waiting for us before sending DATA.
+                        await self._send_informational(
+                            {"type": "http.response.informational", "status": 100}
+                        )
                 else:
                     await self._send_error_response(404)
                     await self._close_stream()
@@ -189,19 +206,14 @@ class HTTPStream:
                         message,
                     )
                 )
-            case {"type": "http.response.early_hint"}, AppState.REQUEST, False:
-                message = cast(HTTPEarlyHintEvent, message)
-                if self.scope["http_version"] in EARLY_HINTS_VERSIONS:
-                    headers = [(b"link", bytes(link).strip()) for link in message["links"]]
-                    await self.send(
-                        InformationalResponse(
-                            stream_id=self.stream_id,
-                            headers=headers,
-                            status_code=103,
-                        )
-                    )
-                else:
-                    raise UnsupportedMessageError(message["type"], self.scope["http_version"])
+            case (
+                {"type": "http.response.early_hint" | "http.response.informational"},
+                AppState.REQUEST,
+                False,
+            ):
+                await self._send_informational(
+                    cast(HTTPEarlyHintEvent | HTTPInformationalEvent, message)
+                )
             case {"type": "http.response.push"}, AppState.REQUEST | AppState.RESPONSE, False:
                 message = cast(HTTPServerPushEvent, message)
                 if self.scope["http_version"] in PUSH_VERSIONS:
@@ -226,6 +238,9 @@ class HTTPStream:
                     raise UnsupportedMessageError(message["type"], self.scope["http_version"])
             case {"type": "http.response.start"}, AppState.REQUEST, False:
                 message = cast(HTTPResponseStartEvent, message)
+                status = int(message["status"])
+                if status < 200:
+                    raise ValueError("Use http.response.informational for 1xx responses")
                 self.response = message
                 headers = build_and_validate_headers(self.response.get("headers", []))
                 self.app_state = AppState.RESPONSE
@@ -233,7 +248,7 @@ class HTTPStream:
                     Response(
                         stream_id=self.stream_id,
                         headers=headers,
-                        status_code=int(self.response["status"]),
+                        status_code=status,
                     )
                 )
             case (
@@ -254,6 +269,53 @@ class HTTPStream:
                 self.app_state = AppState.CLOSED
                 raise UnexpectedMessageError(original_state, message["type"])
 
+    @staticmethod
+    def _expects_continue(request: Request) -> bool:
+        if request.end_stream or request.http_version == "1.0":
+            return False
+        expect = False
+        for name, value in request.headers:
+            name = name.lower()
+            if name == b"content-length" and re.fullmatch(rb"0+", value.strip()):
+                return False
+            if name == b"expect" and b"100-continue" in split_list_header(
+                value.lower(), preserve_quotes=True
+            ):
+                expect = True
+        return expect
+
+    async def _send_informational(
+        self, message: HTTPEarlyHintEvent | HTTPInformationalEvent
+    ) -> None:
+        if self.scope["http_version"] not in INFORMATIONAL_VERSIONS:
+            raise UnsupportedMessageError(message["type"], self.scope["http_version"])
+
+        fields: Iterable[tuple[bytes, bytes]]
+        if message["type"] == "http.response.early_hint":
+            status = 103
+            fields = ((b"link", link) for link in message["links"])
+        else:
+            status = message["status"]
+            fields = message.get("headers", [])
+
+        headers = []
+        for name, value in fields:
+            name = name.lower()
+            if not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9a-z-]+", name) or re.search(
+                rb"[\x00-\x08\x0a-\x1f\x7f]", value
+            ):
+                raise ValueError("Invalid informational response header")
+            if name in {b"content-length", b"transfer-encoding"}:
+                raise ValueError("Informational responses cannot have body framing headers")
+            headers.append((name, value.strip(b" \t")))
+
+        event = InformationalResponse(self.stream_id, headers, status)
+        if status == 100:
+            if not self._expect_continue:
+                return
+            self._expect_continue = False
+        await self.send(event)
+
     async def _send_body(
         self, message: HTTPResponseBodyEvent | HTTPZeroCopySendEvent | HTTPResponsePathsendEvent
     ) -> None:
@@ -268,22 +330,16 @@ class HTTPStream:
                         )
                     )
             elif message["type"] == "http.response.zerocopysend":
-                if message.get("file") is not None:
-                    await self.send(
-                        ZeroCopySend(
-                            self.stream_id,
-                            message["file"],
-                            message.get("offset"),
-                            message.get("count"),
-                        )
+                await self.send(
+                    ZeroCopySend(
+                        self.stream_id,
+                        message["file"],
+                        message.get("offset"),
+                        message.get("count"),
                     )
-            elif os.path.exists(message["path"]):
-                with open(message["path"], "rb") as file:
-                    if "http.response.zerocopysend" in self.scope["extensions"]:
-                        await self.send(ZeroCopySend(self.stream_id, file.fileno()))
-                    else:
-                        while chunk := file.read(65536):
-                            await self.send(Body(self.stream_id, chunk))
+                )
+            else:
+                await self._send_path(message["path"])
 
         if not message.get("more_body", False) and not self.closed:
             if self.response.get("trailers", False):
@@ -296,11 +352,29 @@ class HTTPStream:
                 )
                 await self._send_closed(EndBody(self.stream_id, headers))
 
+    async def _send_path(self, path: str) -> None:
+        try:
+            file = await self.context.run_sync(lambda: open(path, "rb"))
+        except FileNotFoundError:
+            return
+
+        with file:
+            if "http.response.zerocopysend" in self.scope["extensions"]:
+                await self.send(ZeroCopySend(self.stream_id, file.fileno()))
+            else:
+                while chunk := await self.context.run_sync(lambda: file.read(65536)):
+                    await self.send(Body(self.stream_id, chunk))
+
     async def _send_trailers(self, message: HTTPResponseTrailersEvent) -> None:
-        accepted = any(
-            name.lower() == b"te" and value.lower() == b"trailers"
-            for name, value in self.scope["headers"]
-        )
+        # RFC 9110 section 10.1.4 and RFC 9112 section 7.4 allow other
+        # transfer codings alongside the bare "trailers" member in HTTP/1.1.
+        te = (value.lower() for name, value in self.scope["headers"] if name.lower() == b"te")
+        if self.scope["http_version"] == "1.1":
+            accepted = any(
+                b"trailers" in split_list_header(value, preserve_quotes=True) for value in te
+            )
+        else:
+            accepted = b"trailers" in te
         if self.app_state == AppState.REQUEST:
             if self.scope["http_version"] not in ("2", "3") or not accepted:
                 raise UnexpectedMessageError(self.app_state, message["type"])

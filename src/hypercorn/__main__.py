@@ -194,6 +194,13 @@ def main(sys_args: list[str] | None = None) -> int:
         "-u", "--user", help="User to own any unix sockets.", default=sentinel, type=int
     )
 
+    parser.add_argument(
+        "--use-ktls",
+        help="Enable kernel TLS on supported Linux TCP connections.",
+        action=argparse.BooleanOptionalAction,
+        default=sentinel,
+    )
+
     def _convert_verify_mode(value: str) -> ssl.VerifyMode:
         try:
             return ssl.VerifyMode[value]
@@ -299,6 +306,8 @@ def main(sys_args: list[str] | None = None) -> int:
         config.user = args.user
     if args.worker_class is not sentinel:
         config.worker_class = args.worker_class
+    if args.use_ktls is not sentinel:
+        config.use_ktls = args.use_ktls
     if args.verify_mode is not sentinel:
         config.verify_mode = args.verify_mode
     if args.websocket_close_timeout is not sentinel:

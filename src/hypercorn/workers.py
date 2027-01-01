@@ -101,6 +101,7 @@ _EXTRA_SETTINGS = {
     "shutdown_timeout": _positive_float,
     "ssl_handshake_timeout": _positive_float,
     "startup_timeout": _positive_float,
+    "use_ktls": validate_bool,
     "verify_flags": validate_pos_int,
     "verify_mode": validate_pos_int,
     "websocket_close_timeout": validate_websocket_close_timeout,

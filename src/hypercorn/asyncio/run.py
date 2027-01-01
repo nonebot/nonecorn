@@ -9,16 +9,18 @@ from functools import partial
 from multiprocessing.synchronize import Event as EventType
 from os import getpid
 from random import randint
-from socket import socket
+from socket import AF_INET, AF_INET6, socket
 from sys import version_info
 from typing import Any
 
+from .ktls import AsyncioKTLSStream, KTLSListener
 from .lifespan import Lifespan
 from .statsd import StatsdLogger
 from .tcp_server import TCPServer
 from .udp_server import UDPServer
 from .worker_context import WorkerContext
 from ..config import Config, Sockets
+from ..ktls import enable_ktls
 from ..typing import AppWrapper, LifespanState
 from ..utils import (
     check_multiprocess_shutdown_event,
@@ -45,6 +47,7 @@ async def worker_serve(
     sockets: Sockets | None = None,
     shutdown_trigger: Callable[..., Awaitable] | None = None,
 ) -> None:
+    config.validate_bindings(sockets)
     config.set_statsd_logger_class(StatsdLogger)
 
     loop = asyncio.get_event_loop()
@@ -146,14 +149,16 @@ async def _create_servers(
     sockets: Sockets | None,
     task_group: asyncio.TaskGroup,
     clients: set[asyncio.StreamWriter],
-) -> tuple[list[asyncio.Server], list[asyncio.DatagramTransport]]:
+) -> tuple[list[asyncio.Server | KTLSListener], list[asyncio.DatagramTransport]]:
     if sockets is None:
         sockets = config.create_sockets()
 
-    ssl_handshake_timeout = None
-    if config.ssl_enabled:
-        ssl_context = config.create_ssl_context()
-        ssl_handshake_timeout = config.ssl_handshake_timeout
+    ssl_context = config.create_ssl_context() if config.ssl_enabled else None
+    use_ktls = config.use_ktls and ssl_context is not None and enable_ktls(ssl_context)
+
+    async def _ktls_handler(stream: AsyncioKTLSStream) -> None:
+        if not context.terminated.is_set():
+            await TCPServer(app, loop, config, context, lifespan_state, stream, stream).run()
 
     def _server_callback(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if context.terminated.is_set():
@@ -165,20 +170,29 @@ async def _create_servers(
         )
         task.add_done_callback(lambda _: clients.discard(writer))
 
-    servers = []
+    servers: list[asyncio.Server | KTLSListener] = []
     for sock in sockets.secure_sockets:
         if config.workers > 1 and platform.system() == "Windows":
             sock = _share_socket(sock)
 
-        servers.append(
-            await asyncio.start_server(
-                _server_callback,
-                backlog=config.backlog,
-                ssl=ssl_context,
-                sock=sock,
-                ssl_handshake_timeout=ssl_handshake_timeout,
+        if use_ktls and ssl_context is not None and sock.family in (AF_INET, AF_INET6):
+            sock.setblocking(False)
+            sock.listen(config.backlog)
+            servers.append(
+                KTLSListener(
+                    sock, ssl_context, config.ssl_handshake_timeout, task_group, _ktls_handler
+                )
             )
-        )
+        else:
+            servers.append(
+                await asyncio.start_server(
+                    _server_callback,
+                    backlog=config.backlog,
+                    ssl=ssl_context,
+                    sock=sock,
+                    ssl_handshake_timeout=config.ssl_handshake_timeout,
+                )
+            )
         bind = repr_socket_addr(sock.family, sock.getsockname())
         await config.log.info(f"Running on https://{bind} (CTRL + C to quit)")
 

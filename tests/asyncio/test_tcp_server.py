@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import socket
 from io import BytesIO
-from unittest.mock import patch
+from tempfile import TemporaryFile
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
@@ -10,7 +13,8 @@ from hypercorn.app_wrappers import ASGIWrapper
 from hypercorn.asyncio.tcp_server import TCPServer
 from hypercorn.asyncio.worker_context import WorkerContext
 from hypercorn.config import Config
-from hypercorn.events import RawData, ZeroCopySend
+from hypercorn.events import Closed, RawData, ZeroCopySend
+from hypercorn.utils import ClientDisconnectedError
 from .helpers import MemoryReader, MemoryWriter
 from ..helpers import assert_half_close_response, assert_http2_idle_close, echo_framework
 
@@ -104,6 +108,61 @@ async def test_close_while_waiting_for_send_lock(zero_copy: bool) -> None:
 
 
 @pytest.mark.asyncio
+async def test_zero_copy_short_write_and_fallback() -> None:
+    loop = asyncio.get_running_loop()
+    writer = MemoryWriter()
+    server = TCPServer(
+        ASGIWrapper(echo_framework),
+        loop,
+        Config(),
+        WorkerContext(None),
+        {},
+        MemoryReader(),  # type: ignore
+        writer,  # type: ignore
+    )
+    file = BytesIO(b"abcdef")
+    event = ZeroCopySend(file, offset=1, count=4)
+    with patch.object(loop, "sendfile", side_effect=[2, 2]) as sendfile:
+        await server.protocol_send(event)
+        assert sendfile.await_args_list == [
+            call(writer.transport, file, 1, 4),
+            call(writer.transport, file, 3, 2),
+        ]
+    with patch.object(loop, "sendfile", side_effect=NotImplementedError):
+        with patch.object(writer, "drain") as drain:
+            await server.protocol_send(event)
+            assert drain.await_count == 2
+        assert await writer.receive() == b"bcde"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_zero_copy_incomplete_transfer(cancelled: bool) -> None:
+    loop = asyncio.get_running_loop()
+    writer = MemoryWriter()
+    server = TCPServer(
+        ASGIWrapper(echo_framework),
+        loop,
+        Config(),
+        WorkerContext(None),
+        {},
+        MemoryReader(),  # type: ignore
+        writer,  # type: ignore
+    )
+    server.protocol = AsyncMock()
+    with patch.object(
+        loop, "sendfile", side_effect=[2, asyncio.CancelledError() if cancelled else 0]
+    ):
+        with pytest.raises(asyncio.CancelledError if cancelled else OSError):
+            await server.protocol_send(ZeroCopySend(BytesIO(b"ab"), offset=0, count=4))
+    assert writer.is_closing()
+    server.protocol.handle.assert_awaited_once_with(Closed())
+    with patch.object(writer, "write") as write:
+        await server.protocol_send(RawData(b"next response"))
+        write.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_zero_copy_checks_for_close_after_drain() -> None:
     writer = MemoryWriter()
     server = TCPServer(
@@ -122,3 +181,81 @@ async def test_zero_copy_checks_for_close_after_drain() -> None:
         with patch.object(writer, "drain", side_effect=writer.close):
             await server.protocol_send(event)
         sendfile.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_uvloop_zero_copy_tls_fallback() -> None:
+    writer = MemoryWriter(http2=True)
+    server = TCPServer(
+        ASGIWrapper(echo_framework),
+        asyncio.get_running_loop(),
+        Config(),
+        WorkerContext(None),
+        {},
+        MemoryReader(),  # type: ignore
+        writer,  # type: ignore
+    )
+    with (
+        patch("hypercorn.asyncio.tcp_server.check_uvloop", return_value=True),
+        patch("os.sendfile", create=True) as native,
+    ):
+        await server.protocol_send(ZeroCopySend(BytesIO(b"abcdef"), 1, 4))
+    native.assert_not_called()
+    assert await writer.receive() == b"bcde"
+
+
+@pytest.mark.parametrize("action", ["resume", "cancel", "close"])
+def test_uvloop_zero_copy(action: str) -> None:
+    uvloop = pytest.importorskip("uvloop")
+
+    async def run() -> None:
+        if not hasattr(os, "sendfile"):
+            pytest.skip("Requires os.sendfile")
+        loop = asyncio.get_running_loop()
+        context = WorkerContext(None)
+        assert context.can_sendfile(False)
+        assert not context.can_sendfile(True)
+        sender, receiver = socket.socketpair()
+        receiver.setblocking(False)
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        reader, writer = await asyncio.open_connection(sock=sender)
+        server = TCPServer(ASGIWrapper(echo_framework), loop, Config(), context, {}, reader, writer)
+        server.protocol = AsyncMock()
+        with receiver, TemporaryFile() as file:
+            body = bytes(range(256)) * 4096
+            file.write(body)
+            file.flush()
+            await server.protocol_send(RawData(b"header"))
+            with patch("os.sendfile", wraps=os.sendfile) as native:
+                event = ZeroCopySend(file, 1, len(body) - 1)
+                task = asyncio.create_task(server.protocol_send(event))
+                while server._writable is None and not task.done():
+                    await asyncio.sleep(0)
+                native.assert_called()
+                assert not task.done()
+                if action != "resume":
+                    if action == "cancel":
+                        task.cancel()
+                    else:
+                        await server.protocol_send(Closed())
+                    with pytest.raises(
+                        asyncio.CancelledError if action == "cancel" else ClientDisconnectedError
+                    ):
+                        await task
+                    assert writer.is_closing()
+                    server.protocol.handle.assert_awaited_once_with(Closed())
+                else:
+                    data = bytearray()
+                    expected = b"header" + body[1:]
+                    while len(data) < len(expected):
+                        part = await loop.sock_recv(receiver, 65536)
+                        assert part
+                        data.extend(part)
+                    await task
+                    assert data == expected
+                assert server._writable is None
+            writer.close()
+            await writer.wait_closed()
+
+    with asyncio.Runner(loop_factory=uvloop.new_event_loop) as runner:
+        runner.run(asyncio.wait_for(run(), 5))

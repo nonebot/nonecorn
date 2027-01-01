@@ -5,15 +5,18 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from multiprocessing.synchronize import Event as EventType
 from random import randint
+from socket import AF_INET, AF_INET6
 
 import trio
 
+from .ktls import KTLSListener
 from .lifespan import Lifespan
 from .statsd import StatsdLogger
 from .tcp_server import TCPServer
 from .udp_server import UDPServer
 from .worker_context import WorkerContext
 from ..config import Config, Sockets
+from ..ktls import enable_ktls
 from ..typing import AppWrapper, LifespanState
 from ..utils import (
     check_multiprocess_shutdown_event,
@@ -32,6 +35,7 @@ async def worker_serve(
     shutdown_trigger: Callable[..., Awaitable[None]] | None = None,
     task_status: trio.TaskStatus[list[str]] = trio.TASK_STATUS_IGNORED,
 ) -> None:
+    config.validate_bindings(sockets)
     config.set_statsd_logger_class(StatsdLogger)
 
     lifespan_state: LifespanState = {}
@@ -102,7 +106,7 @@ async def _create_listeners(
     nursery: trio.Nursery,
     sockets: Sockets | None,
     task_status: trio.TaskStatus[list[str]] = trio.TASK_STATUS_IGNORED,
-) -> list[trio.SSLListener[trio.SocketStream] | trio.SocketListener]:
+) -> list[trio.SSLListener[trio.SocketStream] | trio.SocketListener | KTLSListener]:
     if sockets is None:
         sockets = config.create_sockets()
         for sock in sockets.secure_sockets:
@@ -111,17 +115,17 @@ async def _create_listeners(
             sock.listen(config.backlog)
 
     ssl_context = config.create_ssl_context()
+    use_ktls = config.use_ktls and ssl_context is not None and enable_ktls(ssl_context)
 
-    listeners: list[trio.SSLListener[trio.SocketStream] | trio.SocketListener] = []
+    listeners: list[trio.SSLListener[trio.SocketStream] | trio.SocketListener | KTLSListener] = []
     binds = []
     for sock in sockets.secure_sockets:
-        listeners.append(
-            trio.SSLListener(
-                trio.SocketListener(trio.socket.from_stdlib_socket(sock)),
-                ssl_context,
-                https_compatible=True,
-            )
-        )
+        assert ssl_context is not None
+        listener = trio.SocketListener(trio.socket.from_stdlib_socket(sock))
+        if use_ktls and sock.family in (AF_INET, AF_INET6):
+            listeners.append(KTLSListener(listener, ssl_context))
+        else:
+            listeners.append(trio.SSLListener(listener, ssl_context, https_compatible=True))
         bind = repr_socket_addr(sock.family, sock.getsockname())
         binds.append(f"https://{bind}")
         await config.log.info(f"Running on https://{bind} (CTRL + C to quit)")

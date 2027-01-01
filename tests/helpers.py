@@ -88,7 +88,16 @@ async def assert_http2_idle_close(
 
 
 class MockSSLObject:
-    def getpeercert(self) -> None:
+    def get_unverified_chain(self) -> list[bytes]:
+        return []
+
+    def getpeercert(self, binary_form: bool = False) -> None:
+        return None
+
+    def version(self) -> str:
+        return "TLSv1.3"
+
+    def cipher(self) -> None:
         return None
 
     def selected_alpn_protocol(self) -> str:

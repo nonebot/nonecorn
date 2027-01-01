@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aioquic.buffer import Buffer
-from aioquic.h3.connection import H3_ALPN
+from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import (
@@ -33,7 +33,10 @@ UNSUPPORTED_VERSION = 0x1A2A3A4A
 
 @pytest.fixture(name="protocol")
 def _protocol() -> QuicProtocol:
-    config = Config()
+    return _make_protocol(Config())
+
+
+def _make_protocol(config: Config) -> QuicProtocol:
     config.certfile = str(ASSETS / "cert.pem")
     config.keyfile = str(ASSETS / "key.pem")
     return QuicProtocol(
@@ -45,6 +48,13 @@ def _protocol() -> QuicProtocol:
         None,
         AsyncMock(),
     )
+
+
+@pytest.mark.parametrize("mode", [ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED])
+def test_direct_quic_protocol_rejects_client_auth(mode: ssl.VerifyMode) -> None:
+    # Direct users of QuicProtocol need not set quic_bind or call create_sockets.
+    with pytest.raises(ValueError, match=rf"HTTP/3 .*verify_mode={mode.name}"):
+        _make_protocol(Config.from_mapping(verify_mode=mode))
 
 
 @pytest.mark.asyncio
@@ -137,6 +147,8 @@ async def test_connection(protocol: QuicProtocol) -> None:
 
     protocol.task_group = MagicMock()
     protocol.task_group._task_group.create_task.side_effect = create_task
+    spawn_app = AsyncMock(return_value=AsyncMock())
+    protocol.task_group.spawn_app = spawn_app
 
     async def exchange() -> list[QuicEvent]:
         for data, _ in client.datagrams_to_send(now=protocol.context.time()):
@@ -162,6 +174,32 @@ async def test_connection(protocol: QuicProtocol) -> None:
 
         client.send_ping(1)
         assert PingAcknowledged(uid=1) in await exchange()
+
+        # This QUIC listener never called Config.create_ssl_context().
+        handshake = next(event for event in events if isinstance(event, HandshakeCompleted))
+        http = H3Connection(client)
+        for path in (b"/one", b"/two"):
+            http.send_headers(
+                stream_id=client.get_next_available_stream_id(),
+                headers=[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"localhost"),
+                    (b":path", path),
+                ],
+                end_stream=True,
+            )
+            await exchange()
+            scope = spawn_app.await_args.args[2]
+            assert scope["raw_path"] == path
+            tls = scope["extensions"]["tls"]
+            assert tls["spec_version"] == "0.3"
+            assert tls["tls_version"] == 0x0304
+            assert tls["cipher_suite"] == int(handshake.cipher_suite)
+            assert tls["client_cert_chain"] == ()
+            assert tls["client_cert_name"] is None
+            assert tls["server_cert"] == (ASSETS / "cert.pem").read_text(encoding="ascii")
+            tls.clear()
     finally:
         for task in tasks:
             task.cancel()

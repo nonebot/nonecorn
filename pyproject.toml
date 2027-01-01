@@ -35,7 +35,7 @@ Documentation = "https://hypercorn.readthedocs.io"
 
 [project.optional-dependencies]
 docs = ["pydata_sphinx_theme", "sphinxcontrib_mermaid"]
-h3 = ["aioquic >= 1.2.0, < 2"]
+h3 = ["aioquic >= 1.10.0, < 2"]
 trio = ["trio"]
 uvloop = ["uvloop"]
 

@@ -137,6 +137,7 @@ class Config:
     statsd_host: str | tuple[str, int] | None = None
     statsd_prefix = ""
     umask: int | None = None
+    use_ktls = False
     use_reloader = False
     user: int | None = None
     verify_flags: VerifyFlags | None = None
@@ -240,13 +241,13 @@ class Config:
                 keyfile=self.keyfile,
                 password=self.keyfile_password,
             )
-            # A combined PEM file may also contain the private key. Only expose certificates.
+            # Only expose the server's leaf, not intermediates or a bundled private key.
             with open(self.certfile, encoding="ascii", errors="replace") as file:
-                certificates = re.findall(
+                certificate = re.search(
                     r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\n?",
                     file.read(),
                 )
-            self.cert_pem = "".join(certificates) or None
+            self.cert_pem = certificate.group() if certificate else None
 
         if self.ca_certs is not None:
             if isinstance(self.ca_certs, (str, os.PathLike)):
@@ -265,7 +266,29 @@ class Config:
     def ssl_enabled(self) -> bool:
         return self.certfile is not None and self.keyfile is not None
 
+    def validate_quic_tls(self) -> None:
+        # aioquic's server does not request and validate client certificates.
+        # CERT_OPTIONAL still requires validating any certificate presented.
+        if self.verify_mode not in (None, VerifyMode.CERT_NONE):
+            mode = VerifyMode(self.verify_mode).name
+            raise ValueError(
+                "HTTP/3 (QUIC) does not support client certificate verification "
+                f"(verify_mode={mode}). Remove quic_bind or --quic-bind to keep "
+                "client authentication on HTTPS over TCP."
+            )
+
+    def validate_bindings(self, sockets: Sockets | None = None) -> None:
+        # Pre-bound sockets can be supplied independently of the configured binds.
+        has_quic = (
+            bool(sockets.quic_sockets)
+            if sockets is not None
+            else self.ssl_enabled and bool(self.quic_bind)
+        )
+        if has_quic:
+            self.validate_quic_tls()
+
     def create_sockets(self) -> Sockets:
+        self.validate_bindings()
         if self.ssl_enabled:
             secure_sockets = self._create_sockets(self.bind)
             insecure_sockets = self._create_sockets(self.insecure_bind)

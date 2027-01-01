@@ -76,6 +76,15 @@ def test_main_cli_override(
     assert getattr(config, config_key) == set_value
 
 
+@pytest.mark.parametrize("flag, enabled", [("--use-ktls", True), ("--no-use-ktls", False)])
+def test_ktls_cli(flag: str, enabled: bool, monkeypatch: MonkeyPatch) -> None:
+    run = Mock()
+    monkeypatch.setattr(hypercorn.__main__, "run", run)
+    assert not Config().use_ktls
+    hypercorn.__main__.main([flag, "asgi:App"])
+    assert run.call_args.args[0].use_ktls is enabled
+
+
 def test_verify_mode_conversion(monkeypatch: MonkeyPatch) -> None:
     run_multiple = Mock()
     monkeypatch.setattr(hypercorn.__main__, "run", run_multiple)

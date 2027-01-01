@@ -2,14 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import ssl
+from unittest.mock import AsyncMock
 
 import pytest
 
 from hypercorn.app_wrappers import ASGIWrapper
 from hypercorn.asyncio.run import worker_serve
 from hypercorn.asyncio.udp_server import UDPServer
-from hypercorn.config import Config
+from hypercorn.config import Config, Sockets
 from ..helpers import sanity_framework, STREAM_REQUESTS, streaming_framework
+
+
+@pytest.mark.asyncio
+async def test_prebound_quic_rejects_client_auth_before_startup() -> None:
+    app = AsyncMock()
+    config = Config.from_mapping(verify_mode=ssl.CERT_REQUIRED)
+    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+        with pytest.raises(ValueError, match="HTTP/3 .*CERT_REQUIRED"):
+            await worker_serve(app, config, sockets=Sockets([], [], [sock]))
+    app.assert_not_awaited()
 
 
 @pytest.mark.asyncio

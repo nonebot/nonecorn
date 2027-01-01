@@ -23,6 +23,7 @@ class ProtocolWrapper:
         send: Callable[[Event], Awaitable[None]],
         alpn_protocol: str | None = None,
         tls: dict | None = None,
+        ktls_tx: bool = False,
     ) -> None:
         self.app = app
         self.config = config
@@ -60,6 +61,7 @@ class ProtocolWrapper:
                 self.server,
                 self.send,
                 self.tls,
+                ktls_tx,
             )
 
     async def initiate(self) -> None:

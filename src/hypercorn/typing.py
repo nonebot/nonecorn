@@ -103,9 +103,9 @@ class HTTPServerPushEvent(TypedDict):
 class HTTPZeroCopySendEvent(TypedDict):
     type: Literal["http.response.zerocopysend"]
     file: int
-    offset: Optional[int]
-    count: Optional[int]
-    more_body: Optional[bool]
+    offset: NotRequired[int | None]
+    count: NotRequired[int | None]
+    more_body: NotRequired[bool]
     headers: NotRequired[Iterable[tuple[bytes, bytes]]]
 
 
@@ -118,6 +118,12 @@ class HTTPResponseTrailersEvent(TypedDict):
 class HTTPEarlyHintEvent(TypedDict):
     type: Literal["http.response.early_hint"]
     links: Iterable[bytes]
+
+
+class HTTPInformationalEvent(TypedDict):
+    type: Literal["http.response.informational"]
+    status: int
+    headers: NotRequired[Iterable[tuple[bytes, bytes]]]
 
 
 class HTTPResponsePathsendEvent(TypedDict):
@@ -244,6 +250,7 @@ ASGISendEvent = (
     | HTTPResponsePathsendEvent
     | HTTPResponseTrailersEvent
     | HTTPEarlyHintEvent
+    | HTTPInformationalEvent
     | HTTPDisconnectEvent
     | WebsocketAcceptEvent
     | WebsocketSendEvent
@@ -350,6 +357,10 @@ class WorkerContext(Protocol):
     single_task_class: type[SingleTask]
     terminate: Event
     terminated: Event
+
+    @staticmethod
+    async def run_sync[T](func: Callable[[], T]) -> T:
+        pass
 
     @staticmethod
     def can_sendfile(ssl: bool) -> bool:

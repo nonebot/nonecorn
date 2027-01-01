@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, call, Mock
 
@@ -12,8 +13,17 @@ from _pytest.monkeypatch import MonkeyPatch
 import hypercorn.protocol.h11
 from hypercorn.asyncio.worker_context import EventWrapper, WorkerContext
 from hypercorn.config import Config
-from hypercorn.events import Closed, RawData, Updated
-from hypercorn.protocol.events import Body, Data, EndBody, EndData, Request, Response, StreamClosed
+from hypercorn.events import Closed, RawData, Updated, ZeroCopySend
+from hypercorn.protocol.events import (
+    Body,
+    Data,
+    EndBody,
+    EndData,
+    Request,
+    Response,
+    StreamClosed,
+    ZeroCopySend as StreamZeroCopySend,
+)
 from hypercorn.protocol.h11 import H2CProtocolRequiredError, H2ProtocolAssumedError, H11Protocol
 from hypercorn.protocol.http_stream import HTTPStream
 from hypercorn.protocol.ws_stream import WSStream
@@ -44,6 +54,70 @@ async def _protocol(monkeypatch: MonkeyPatch) -> H11Protocol:
         None,
         AsyncMock(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("websocket", [False, True])
+@pytest.mark.parametrize("sized", [False, True])
+async def test_zero_copy_file_range(protocol: H11Protocol, websocket: bool, sized: bool) -> None:
+    upgrade = (
+        b"Connection: Upgrade\r\nUpgrade: websocket\r\n"
+        b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: UnQ3lpJAH6j2PslA993iKQ==\r\n"
+        if websocket
+        else b""
+    )
+    await protocol.handle(RawData(b"GET / HTTP/1.1\r\nHost: test\r\n" + upgrade + b"\r\n"))
+    headers = [(b"content-length", b"5")] if sized else []
+    await protocol.stream_send(Response(stream_id=1, status_code=403, headers=headers))
+    wire = bytearray()
+
+    async def send(event: object) -> None:
+        if isinstance(event, RawData):
+            wire.extend(event.data)
+        elif isinstance(event, ZeroCopySend):
+            event.file.seek(event.offset)
+            wire.extend(event.file.read(event.count))
+
+    protocol.send = send
+    path = Path("tests/assets/config.toml")
+    size = path.stat().st_size
+    with path.open("rb") as file:
+        file.seek(size - 3)
+        fd = file.fileno()
+        await protocol.stream_send(StreamZeroCopySend(1, fd, count=500))
+        assert file.tell() == size - 3
+        await protocol.stream_send(StreamZeroCopySend(1, fd, offset=size + 1))
+        await protocol.stream_send(StreamZeroCopySend(1, fd, offset=0, count=0))
+        await protocol.stream_send(StreamZeroCopySend(1, fd, offset=0, count=1))
+        assert file.tell() == size - 3
+    await protocol.stream_send(Body(1, b"!"))
+    await protocol.stream_send(EndBody(1))
+    data = path.read_bytes()
+    if sized:
+        assert wire == data[-3:] + data[:1] + b"!"
+    else:
+        assert wire == b"3\r\n" + data[-3:] + b"\r\n1\r\n" + data[:1] + b"\r\n1\r\n!\r\n0\r\n\r\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [b"1", b"10"])
+async def test_zero_copy_content_length_mismatch(protocol: H11Protocol, length: bytes) -> None:
+    await protocol.handle(RawData(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"))
+    await protocol.stream_send(Response(1, [(b"content-length", length)], 200))
+    with open(__file__, "rb") as file, pytest.raises(h11.LocalProtocolError):
+        file.seek(-2, 2)
+        await protocol.stream_send(StreamZeroCopySend(1, file.fileno(), count=10))
+        await protocol.stream_send(EndBody(1))
+    assert protocol.send.await_args == call(Closed())  # type: ignore
+
+
+@pytest.mark.asyncio
+async def test_zero_copy_negative_range(protocol: H11Protocol) -> None:
+    with open(__file__, "rb") as file:
+        for offset, count in [(-1, 2), (0, -1)]:
+            with pytest.raises(ValueError):
+                await protocol.stream_send(StreamZeroCopySend(1, file.fileno(), offset, count))
+    protocol.send.assert_not_called()  # type: ignore
 
 
 @pytest.mark.asyncio
@@ -386,6 +460,71 @@ async def test_protocol_handle_pipelining(protocol: H11Protocol) -> None:
         )
     protocol.can_read.clear.assert_called()  # type: ignore
     protocol.can_read.wait.assert_called()  # type: ignore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eager", [None, 100, 103])
+async def test_informational_with_expect_continue(eager: int | None) -> None:
+    client = h11.Connection(h11.CLIENT)
+    task_group = AsyncMock()
+
+    async def send(event: object) -> None:
+        if isinstance(event, RawData):
+            client.receive_data(event.data)
+
+    protocol = H11Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        task_group,
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        send,
+    )
+
+    async def spawn_app(*args: Any) -> AsyncMock:
+        app_send = args[-1]
+        if eager == 100:
+            await app_send(
+                {
+                    "type": "http.response.informational",
+                    "status": 100,
+                    "headers": [(b"x-app", b"1")],
+                }
+            )
+        elif eager == 103:
+            await app_send({"type": "http.response.early_hint", "links": [b"</a>"]})
+        return AsyncMock()
+
+    task_group.spawn_app.side_effect = spawn_app
+    request = h11.Request(
+        method="POST",
+        target="/",
+        headers=[("host", "test"), ("expect", "100-continue"), ("content-length", "1")],
+    )
+    await protocol.handle(RawData(client.send(request)))
+    stream = protocol.stream
+    assert isinstance(stream, HTTPStream)
+    await stream.app_send({"type": "http.response.informational", "status": 100})
+    response = client.next_event()
+    assert isinstance(response, h11.InformationalResponse) and response.status_code == 100
+    assert ((b"x-app", b"1") in response.headers) == (eager == 100)
+    if eager != 103:
+        await stream.app_send({"type": "http.response.early_hint", "links": [b"</a>"]})
+    response = client.next_event()
+    assert isinstance(response, h11.InformationalResponse) and response.status_code == 103
+    assert (b"link", b"</a>") in response.headers
+    await protocol.handle(RawData(client.send(h11.Data(data=b"x"))))
+    client.send(h11.EndOfMessage())
+    await stream.app_send({"type": "http.response.start", "status": 200, "headers": []})
+    await stream.app_send({"type": "http.response.body", "body": b"ok", "more_body": False})
+    final = client.next_event()
+    assert isinstance(final, h11.Response) and final.status_code == 200
+    body = client.next_event()
+    assert isinstance(body, h11.Data) and body.data == b"ok"
+    assert isinstance(client.next_event(), h11.EndOfMessage)
 
 
 @pytest.mark.asyncio

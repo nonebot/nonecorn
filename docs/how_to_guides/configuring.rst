@@ -89,7 +89,7 @@ bind                                 ``-b``, ``--bind``            The TCP host/
                                                                    127.0.0.1:5000, 127.0.0.1,
                                                                    unix:/tmp/socket or fd://33
                                                                    respectively.
-ca_certs                             ``--ca-certs``                Path to the SSL CA certificate file.
+ca_certs                             ``--ca-certs``                CA certificate file for TLS over TCP.
 certfile                             ``--certfile``                Path to the SSL certificate file.
 ciphers                              ``--ciphers``                 Ciphers to use for the SSL setup.               ``ECDHE+AESGCM``
 debug                                ``--debug``                   Enable debug mode, i.e. extra logging           ``False``
@@ -161,12 +161,13 @@ statsd_host                          ``--statsd-host``             The host:port
 statsd_prefix                        ``--statsd-prefix``           Prefix for all statsd messages.
 umask                                ``-m``, ``--umask``           The permissions bit mask to use on any
                                                                    unix sockets.
+use_ktls                             ``--use-ktls``                Request kernel TLS on Linux TCP sockets.         False
 use_reloader                         ``--reload``                  Enable automatic reloads on code changes.
 user                                 ``-u``, ``--user``            User to own any unix sockets.
 verify_flags                         N/A                           SSL context verify flags.
-verify_mode                          ``--verify-mode``             SSL verify mode for peer's certificate,
-                                                                   see ssl.VerifyMode enum for possible
-                                                                   values.
+verify_mode                          ``--verify-mode``             Client certificate policy for TLS over TCP.
+                                                                   QUIC listeners reject ``CERT_OPTIONAL`` and
+                                                                   ``CERT_REQUIRED`` at startup.
 websocket_close_timeout              ``--websocket-close-timeout`` Seconds to wait for the peer's reply after      5s
                                                                    the application initiates a WebSocket close.
                                                                    Zero skips the wait. On timeout the server

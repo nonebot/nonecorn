@@ -12,14 +12,17 @@ from aioquic.quic.events import (
     ConnectionIdIssued,
     ConnectionIdRetired,
     ConnectionTerminated,
+    HandshakeCompleted,
     ProtocolNegotiated,
 )
 from aioquic.quic.packet import encode_quic_version_negotiation, pull_quic_header, QuicPacketType
+from cryptography.hazmat.primitives.serialization import Encoding
 
 from .h3 import H3Protocol
 from ..config import Config
 from ..events import Closed, Event, RawData
 from ..typing import AppWrapper, ConnectionState, SingleTask, TaskGroup, WorkerContext
+from ..utils import tls_extension
 
 
 @dataclass
@@ -41,6 +44,7 @@ class QuicProtocol:
         server: tuple[str, int] | None,
         send: Callable[[Event], Awaitable[None]],
     ) -> None:
+        config.validate_quic_tls()
         self.app = app
         self.config = config
         self.context = context
@@ -54,6 +58,7 @@ class QuicProtocol:
         self.quic_config.load_cert_chain(
             certfile=config.certfile, keyfile=config.keyfile, password=config.keyfile_password
         )
+        self.server_cert = self.quic_config.certificate.public_bytes(Encoding.PEM).decode("ascii")
 
     @property
     def idle(self) -> bool:
@@ -152,6 +157,17 @@ class QuicProtocol:
                     self.server,
                     connection.quic,
                     partial(self.send_all, connection),
+                    # QUIC uses TLS 1.3. Early requests can precede HandshakeCompleted.
+                    tls=tls_extension(self.server_cert, 0x0304),
+                )
+            elif isinstance(event, HandshakeCompleted) and connection.h3 is not None:
+                certificates = event.peer_certificates
+                connection.h3.tls = tls_extension(
+                    self.server_cert,
+                    0x0304,
+                    int(event.cipher_suite),
+                    tuple(cert.public_bytes(Encoding.PEM).decode("ascii") for cert in certificates),
+                    certificates[0].subject.rfc4514_string() if certificates else None,
                 )
             elif isinstance(event, ConnectionIdIssued):
                 connection.cids.add(event.connection_id)

@@ -2,17 +2,19 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from math import inf
-from typing import Any
+from typing import Any, cast
 
 import trio
 
+from .ktls import TrioKTLSStream
 from .task_group import TaskGroup
 from .worker_context import TrioSingleTask, WorkerContext
 from ..config import Config
-from ..events import Closed, Event, RawData, Updated
+from ..events import Closed, Event, RawData, Updated, ZeroCopySend
 from ..protocol import ProtocolWrapper
+from ..sendfile import sendfile
 from ..typing import AppWrapper, ConnectionState, LifespanState
-from ..utils import get_tls_info, parse_socket_addr
+from ..utils import ClientDisconnectedError, get_tls_info, parse_socket_addr
 
 MAX_RECV = 2**16
 
@@ -24,7 +26,7 @@ class TCPServer:
         config: Config,
         context: WorkerContext,
         state: LifespanState,
-        stream: trio.SSLStream[trio.SocketStream],
+        stream: trio.SocketStream | trio.SSLStream[trio.SocketStream] | TrioKTLSStream,
     ) -> None:
         self.app = app
         self.config = config
@@ -39,20 +41,25 @@ class TCPServer:
         return self.run().__await__()
 
     async def run(self) -> None:
-        try:
+        ktls_tx = False
+        if hasattr(self.stream, "do_handshake"):
+            ssl_stream = cast("trio.SSLStream[trio.SocketStream] | TrioKTLSStream", self.stream)
             try:
                 with trio.fail_after(self.config.ssl_handshake_timeout):
-                    await self.stream.do_handshake()
-            except (trio.BrokenResourceError, trio.TooSlowError):
+                    await ssl_stream.do_handshake()
+            except (OSError, trio.BrokenResourceError, trio.ClosedResourceError, trio.TooSlowError):
                 return  # Handshake failed
-            alpn_protocol = self.stream.selected_alpn_protocol()
-            socket = self.stream.transport_stream.socket
-            ssl_object = self.stream._ssl_object
-            tls = get_tls_info(ssl_object)
-            if tls:
-                tls["server_cert"] = self.config.cert_pem
+            if isinstance(ssl_stream, TrioKTLSStream):
+                socket = ssl_object = ssl_stream.socket
+                ktls_tx = ssl_stream.ktls_tx
+            else:
+                socket = ssl_stream.transport_stream.socket
+                # Trio does not yet forward SSLObject.get_unverified_chain().
+                ssl_object = ssl_stream._ssl_object
+            alpn_protocol = ssl_object.selected_alpn_protocol()
+            tls = get_tls_info(ssl_object, self.config.cert_pem)
             ssl = True
-        except AttributeError:  # Not SSL
+        else:
             alpn_protocol = "http/1.1"
             socket = self.stream.socket
             tls = None
@@ -76,6 +83,7 @@ class TCPServer:
                     self.protocol_send,
                     alpn_protocol,
                     tls,
+                    ktls_tx,
                 )
                 await self.protocol.initiate()
                 await self.idle_task.restart(self._task_group, self._idle_timeout)
@@ -109,8 +117,31 @@ class TCPServer:
                             # A cancelled write may have sent only part of a frame.
                             await trio.aclose_forcefully(self.stream)
                             raise
-                except (trio.BrokenResourceError, trio.ClosedResourceError):
+                except (OSError, trio.BrokenResourceError, trio.ClosedResourceError):
                     await self.protocol.handle(Closed())
+            case ZeroCopySend():
+                try:
+                    async with self.send_lock:
+                        stream = self.stream
+                        if isinstance(stream, TrioKTLSStream):
+                            await stream.send_file(event, self.context)
+                            return
+                        await sendfile(
+                            event,
+                            self.context,
+                            stream.send_all,
+                            stream.socket.fileno if isinstance(stream, trio.SocketStream) else None,
+                            stream.wait_send_all_might_not_block,
+                        )
+                except BaseException as error:
+                    # h11 has already committed the length of this frame.
+                    await trio.aclose_forcefully(self.stream)
+                    await self.protocol.handle(Closed())
+                    if isinstance(
+                        error, (ConnectionError, trio.BrokenResourceError, trio.ClosedResourceError)
+                    ):
+                        raise ClientDisconnectedError() from error
+                    raise
             case Updated():
                 if event.idle:
                     await self.idle_task.restart(self._task_group, self._idle_timeout)
@@ -123,6 +154,7 @@ class TCPServer:
                 with trio.fail_after(self.config.read_timeout or inf):
                     data = await self.stream.receive_some(MAX_RECV)
             except (
+                OSError,
                 trio.ClosedResourceError,
                 trio.BrokenResourceError,
                 trio.TooSlowError,
@@ -136,7 +168,8 @@ class TCPServer:
 
     async def _close(self) -> None:
         try:
-            await self.stream.send_eof()
+            if not isinstance(self.stream, TrioKTLSStream):
+                await self.stream.send_eof()
         except (
             trio.BrokenResourceError,
             AttributeError,

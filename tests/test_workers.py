@@ -5,7 +5,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, call, Mock
 
 import pytest
 
@@ -61,10 +61,12 @@ def test_worker_settings() -> None:
     cfg.set("websocket_close_timeout", "0.25")
     cfg.set("websocket_max_message_size", 0)
     cfg.set("read_timeout", 1)
+    cfg.set("use_ktls", True)
     cfg.set("verify_flags", None)
     cfg.set("logconfig_json", "log.json")
     config = _worker_config(cfg, {"read_timeout": 7})
     assert config.read_timeout == 7
+    assert config.use_ktls
     assert config.backlog == config.keep_alive_timeout == 0
     assert config.max_requests is None
     assert config.verify_flags is None

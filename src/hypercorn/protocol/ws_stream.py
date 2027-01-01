@@ -208,6 +208,7 @@ class WSStream:
         send: Callable[[Event], Awaitable[None]],
         stream_id: int,
         tls: dict | None = None,
+        ktls_tx: bool = False,
     ) -> None:
         self.app = app
         self.app_put: Callable[[ASGIReceiveEvent], Awaitable[None]] | None = None
@@ -231,6 +232,7 @@ class WSStream:
         self.start_time: float
         self.stream_id = stream_id
         self.tls = tls
+        self.ktls_tx = ktls_tx
 
         self.connection: Connection | None = None
         self.handshake: Handshake
@@ -287,10 +289,12 @@ class WSStream:
                         "websocket.http.response.trailers": {},
                     },
                 }
-                if event.http_version == "1.1" and self.context.can_sendfile(self.scheme == "wss"):
+                if event.http_version == "1.1" and (
+                    self.ktls_tx or self.context.can_sendfile(self.scheme == "wss")
+                ):
                     self.scope["extensions"]["websocket.http.response.zerocopysend"] = {}
                 if self.scheme == "wss" and self.tls:
-                    self.scope["extensions"]["tls"] = self.tls
+                    self.scope["extensions"]["tls"] = self.tls.copy()
 
                 if not valid_server_name(self.config, event.headers):
                     self.app_state = AppState.CLOSED
@@ -464,9 +468,11 @@ class WSStream:
 
     async def _send_rejection(
         self,
-        message: WebsocketResponseBodyEvent
-        | WebsocketResponseZeroCopySendEvent
-        | WebsocketResponseTrailersEvent,
+        message: (
+            WebsocketResponseBodyEvent
+            | WebsocketResponseZeroCopySendEvent
+            | WebsocketResponseTrailersEvent
+        ),
     ) -> None:
         if message["type"] == "websocket.http.response.trailers":
             # Both h11 and h2 require a single final block of trailers.

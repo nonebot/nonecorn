@@ -17,6 +17,7 @@ class Request(Event):
     method: str
     raw_path: bytes
     state: ConnectionState
+    end_stream: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,8 +71,9 @@ class InformationalResponse(Event):
     status_code: int
 
     def __post_init__(self) -> None:
-        if self.status_code >= 200 or self.status_code < 100:
-            raise ValueError(f"Status code must be 1XX not {self.status_code}")
+        status = self.status_code
+        if not isinstance(status, int) or not 100 <= status < 200 or status == 101:
+            raise ValueError("Expected an integer 1xx status other than 101")
 
 
 @dataclass(frozen=True)
