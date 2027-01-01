@@ -144,6 +144,12 @@ class HTTPStream:
                     self.scope["extensions"]["http.request.trailers"] = {}
                 self.scope["extensions"]["http.response.trailers"] = {}
                 self.scope["extensions"]["http.response.pathsend"] = {}
+                if event.http_version == "2":
+                    self.scope["extensions"]["http.response.priority"] = (
+                        dict(event.priority)
+                        if event.priority is not None
+                        else {"weight": 16, "depends_on": 0}
+                    )
                 if event.http_version in PUSH_VERSIONS:
                     self.scope["extensions"]["http.response.push"] = {}
                 elif self.ktls_tx or self.context.can_sendfile(self.scheme == "https"):

@@ -118,6 +118,7 @@ async def test_handle_request_http_2(stream: HTTPStream) -> None:
             "http.response.pathsend": {},
             "http.response.early_hint": {},
             "http.response.informational": {},
+            "http.response.priority": {"weight": 16, "depends_on": 0},
             "http.response.push": {},
         },
         "state": ConnectionState({}),

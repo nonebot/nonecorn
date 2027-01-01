@@ -24,6 +24,11 @@ class ASGIVersions(TypedDict, total=False):
     version: Literal["2.0"] | Literal["3.0"]
 
 
+class HTTPResponsePriority(TypedDict):
+    weight: int
+    depends_on: int
+
+
 class HTTPScope(TypedDict):
     type: Literal["http"]
     asgi: ASGIVersions

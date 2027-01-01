@@ -150,6 +150,35 @@ are sent at most once between them. Some older HTTP/1.1
 clients may mishandle 103, as described in `RFC 8297 section 3
 <https://www.rfc-editor.org/rfc/rfc8297#section-3>`_.
 
+HTTP/2 stream priority
+----------------------
+
+For HTTP/2 requests, including h2c, Nonecorn exposes the Gunicorn-compatible
+``http.response.priority`` extension. Applications can read the client's
+initial stream priority from the HTTP scope.
+
+.. code-block:: python
+
+    priority = scope.get("extensions", {}).get("http.response.priority")
+    if priority is not None:
+        weight = priority["weight"]
+        parent_stream_id = priority["depends_on"]
+
+``weight`` ranges from 1 to 256 and defaults to 16. For client requests,
+``depends_on`` defaults to 0, the root of the HTTP/2 dependency tree.
+For server push, it defaults to the ID of the stream carrying the
+``PUSH_PROMISE`` (see `RFC 7540 section 5.3.5
+<https://www.rfc-editor.org/rfc/rfc7540#section-5.3.5>`_). Priority information in
+HEADERS takes precedence over an earlier PRIORITY frame. For future streams,
+Nonecorn retains the latest explicit priority for each stream in the
+connection's bounded priority tree until the stream opens or is discarded.
+
+Treat these fields as a read-only snapshot. Later PRIORITY frames update
+the server's scheduling without changing the scope. There is no matching
+``send()`` message. The fields describe the legacy HTTP/2 dependency tree
+defined in `RFC 7540 section 5.3 <https://www.rfc-editor.org/rfc/rfc7540#section-5.3>`_.
+The RFC 9218 ``Priority`` header remains available in ``scope["headers"]``.
+
 Sending files from ASGI
 -----------------------
 

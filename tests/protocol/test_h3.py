@@ -118,6 +118,7 @@ async def test_informational_before_final_response(end_stream: bool) -> None:
         await protocol.handle(packet(*sent.args, **sent.kwargs))
         put.assert_any_await({"type": "http.request", "body": b"upload", "more_body": True})
     stream = protocol.streams[0]
+    assert "http.response.priority" not in stream.scope["extensions"]
     await stream.app_send({"type": "http.response.informational", "status": 100})
     await stream.app_send({"type": "http.response.informational", "status": 102})
     await stream.app_send({"type": "http.response.early_hint", "links": [b"</a>"]})

@@ -11,6 +11,7 @@ from h2.events import (
     ConnectionTerminated,
     DataReceived,
     InformationalResponseReceived,
+    PushedStreamReceived,
     RemoteSettingsChanged,
     ResponseReceived,
     StreamEnded,
@@ -142,6 +143,186 @@ async def test_stream_buffer_complete() -> None:
     assert not stream_buffer.complete
     await stream_buffer.pop(20)
     assert stream_buffer.complete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["default", "headers", "early", "same_batch", "override", "upgrade"]
+)
+async def test_priority_snapshot(mode: str) -> None:
+    client = H2Connection()
+    tasks = Mock()
+    snapshots = []
+
+    async def spawn_app(app: object, config: Config, scope: Scope, send: Callable) -> AsyncMock:
+        assert scope["type"] == "http"
+        # Capture the value before _create_stream returns, as an eager app would.
+        snapshots.append(scope["extensions"]["http.response.priority"].copy())
+        return AsyncMock()
+
+    tasks.spawn_app = AsyncMock(side_effect=spawn_app)
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        tasks,
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        AsyncMock(),
+    )
+    headers = [
+        (b":method", b"GET"),
+        (b":scheme", b"http"),
+        (b":authority", b"test"),
+        (b":path", b"/"),
+    ]
+    if mode == "upgrade":
+        await protocol.initiate(headers, client.initiate_upgrade_connection())
+        stream_id = 1
+    else:
+        client.initiate_connection()
+        stream_id = 3
+        if mode in {"early", "same_batch", "override"}:
+            client.prioritize(3, weight=1)
+            client.prioritize(3, weight=256, depends_on=1)
+            if mode != "same_batch":
+                await protocol.handle(RawData(client.data_to_send()))
+        if mode in {"headers", "override"}:
+            client.send_headers(
+                3,
+                headers,
+                end_stream=True,
+                priority_weight=101,
+                priority_depends_on=1,
+                priority_exclusive=True,
+            )
+        else:
+            client.send_headers(3, headers, end_stream=True)
+        await protocol.handle(RawData(client.data_to_send()))
+
+    if mode in {"headers", "override"}:
+        expected = {"weight": 101, "depends_on": 1}
+    elif mode in {"early", "same_batch"}:
+        expected = {"weight": 256, "depends_on": 1}
+    else:
+        expected = {"weight": 16, "depends_on": 0}
+    assert snapshots == [expected]
+    scope = tasks.spawn_app.await_args.args[2]
+    with patch.object(
+        protocol.priority, "reprioritize", wraps=protocol.priority.reprioritize
+    ) as update:
+        client.prioritize(stream_id, weight=42)
+        await protocol.handle(RawData(client.data_to_send()))
+        update.assert_called_once_with(
+            stream_id=stream_id, depends_on=None, weight=42, exclusive=False
+        )
+    assert scope["extensions"]["http.response.priority"] == expected
+    assert not protocol._pending_priorities
+    client.send_headers(stream_id + 2, headers, end_stream=True)
+    await protocol.handle(RawData(client.data_to_send()))
+    assert snapshots == [expected, {"weight": 16, "depends_on": 0}]
+    await protocol.handle(Closed())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["default", "placeholder", "early", "many_priorities", "during_promise"]
+)
+async def test_push_priority(mode: str) -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    client.send_headers(
+        7,
+        [(":method", "GET"), (":scheme", "https"), (":authority", "test"), (":path", "/")],
+        end_stream=True,
+    )
+    if mode in {"early", "many_priorities"}:
+        client.prioritize(2, weight=101, depends_on=0)
+        if mode == "many_priorities":
+            # Cross the old 256-entry snapshot limit before promising stream 2.
+            for stream_id in range(9, 9 + 2 * 256, 2):
+                client.prioritize(stream_id, weight=32)
+    elif mode == "placeholder":
+        # A dependency can create a tree node for 2 without prioritizing 2 itself.
+        client.prioritize(9, weight=32, depends_on=2)
+    promises = []
+
+    async def send(event: Event) -> None:
+        if isinstance(event, RawData):
+            for frame in client.receive_data(event.data):
+                if isinstance(frame, PushedStreamReceived):
+                    promises.append((frame.parent_stream_id, frame.pushed_stream_id))
+                    if mode == "during_promise":
+                        client.prioritize(2, weight=101, depends_on=0)
+                        await protocol.handle(RawData(client.data_to_send()))
+
+    tasks = Mock(spawn_app=AsyncMock(return_value=AsyncMock()))
+    protocol = H2Protocol(
+        Mock(), Config(), WorkerContext(None), tasks, ConnectionState({}), True, None, None, send
+    )
+    await protocol.handle(RawData(client.data_to_send()))
+    await protocol.streams[7].app_send(
+        {"type": "http.response.push", "path": "/asset", "headers": []}
+    )
+    assert promises == [(7, 2)]
+    scope = tasks.spawn_app.await_args.args[2]
+    assert scope["path"] == "/asset"
+    explicit = mode in {"early", "many_priorities", "during_promise"}
+    expected = {"weight": 101, "depends_on": 0} if explicit else {"weight": 16, "depends_on": 7}
+    assert 2 not in protocol._pending_priorities
+
+    # A dependent push cannot run while its parent is ready to send.
+    protocol.priority.unblock(7)
+    protocol.priority.unblock(2)
+    ready = [next(protocol.priority) for _ in range(8)]
+    if explicit:
+        # Root siblings with weights 101 and 16 must both run, favoring stream 2.
+        assert ready.count(2) > ready.count(7) > 0
+    else:
+        assert set(ready) == {7}
+    protocol.priority.block(7)
+    assert next(protocol.priority) == 2
+    assert scope["extensions"]["http.response.priority"] == expected
+    client.prioritize(2, weight=42, depends_on=7)
+    await protocol.handle(RawData(client.data_to_send()))
+    assert 2 not in protocol._pending_priorities
+    assert scope["extensions"]["http.response.priority"] == expected
+    await protocol.handle(Closed())
+
+
+@pytest.mark.asyncio
+async def test_pending_priority_updates_and_cleanup() -> None:
+    client = H2Connection()
+    client.initiate_connection()
+    tasks = Mock(spawn_app=AsyncMock(return_value=AsyncMock()))
+    protocol = H2Protocol(
+        Mock(),
+        Config(),
+        WorkerContext(None),
+        tasks,
+        ConnectionState({}),
+        False,
+        None,
+        None,
+        AsyncMock(),
+    )
+    for stream_id in range(1, 11, 2):
+        client.prioritize(stream_id, weight=10)
+    client.prioritize(1, weight=20)
+    await protocol.handle(RawData(client.data_to_send()))
+    assert len(protocol._pending_priorities) == 5
+    assert protocol._pending_priorities[1] == (20, 0)
+    client.send_headers(
+        7,
+        [(":method", "GET"), (":scheme", "http"), (":authority", "test"), (":path", "/")],
+        end_stream=True,
+    )
+    await protocol.handle(RawData(client.data_to_send()))
+    assert protocol._pending_priorities == {9: (10, 0)}
+    await protocol.handle(Closed())
+    assert not protocol._pending_priorities
 
 
 @pytest.mark.asyncio
@@ -835,6 +1016,7 @@ async def test_websocket_end_stream_without_close(end_on_headers: bool) -> None:
         sender = group.create_task(protocol.send_task())
         await protocol.handle(RawData(client.data_to_send()))
         stream = protocol.streams[1]
+        assert "http.response.priority" not in stream.scope["extensions"]
         await stream.app_send({"type": "websocket.accept", "subprotocol": None, "headers": []})
         if not end_on_headers:
             # Pending data must not block the reader that processes WINDOW_UPDATE.

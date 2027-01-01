@@ -177,6 +177,8 @@ class H2Protocol:
         self._inputs: dict[int, deque[_StreamInput]] = {}
         self._connection_credit = 0
         self._stream_credit: dict[int, int] = {}
+        self._pending_priorities: dict[int, tuple[int, int]] = {}
+        self._pending_pushes: set[int] = set()
         # The below are used by the sending task
         self.has_data = self.context.event_class()
         self.priority = priority.PriorityTree()
@@ -282,6 +284,7 @@ class H2Protocol:
 
     async def _close_buffer(self, stream_id: int) -> None:
         buffer = self.stream_buffers.pop(stream_id, None)
+        self._pending_priorities.pop(stream_id, None)
         try:
             self.priority.remove_stream(stream_id)
         except priority.MissingStreamError:
@@ -381,10 +384,12 @@ class H2Protocol:
         # h2 has already applied the whole batch, including any resets or
         # END_STREAM frames. Defer WINDOW_UPDATE until we have seen those too.
         credits: dict[int, int] = {}
+        prune_priorities = False
         for event in events:
             if self.closed:
                 return
             if isinstance(event, h2.events.RequestReceived):
+                prune_priorities = True
                 if self._draining:
                     try:
                         self.connection.reset_stream(
@@ -417,6 +422,7 @@ class H2Protocol:
             elif isinstance(event, h2.events.WindowUpdated):
                 await self._window_updated(event.stream_id)
             elif isinstance(event, h2.events.PriorityUpdated):
+                prune_priorities = True
                 await self._priority_updated(event)
             elif isinstance(event, h2.events.RemoteSettingsChanged):
                 if h2.settings.SettingCodes.INITIAL_WINDOW_SIZE in event.changed_settings:
@@ -438,6 +444,12 @@ class H2Protocol:
                 )
         if self.closed:
             return
+        # Skipped or refused client stream IDs can no longer become requests.
+        # h2's high-water mark includes the entire batch, so only use it now.
+        if prune_priorities and self._pending_priorities:
+            for stream_id in list(self._pending_priorities):
+                if stream_id % 2 and stream_id <= self.connection.highest_inbound_stream_id:
+                    del self._pending_priorities[stream_id]
         # Wait for the initial SETTINGS ACK so h2 cannot apply the zero limit
         # to requests sent before the peer received our second SETTINGS frame.
         if (
@@ -569,9 +581,30 @@ class H2Protocol:
                 exclusive=event.exclusive,
             )
             self.priority.block(event.stream_id)
+
+        # Store one pair per future stream accepted by the bounded priority tree.
+        # Evicting it independently would make an explicitly prioritized push
+        # indistinguishable from a placeholder created by another dependency.
+        if event.stream_id % 2:
+            future = event.stream_id > self._last_request_id
+        else:
+            future = (
+                event.stream_id > self.connection.highest_outbound_stream_id
+                or event.stream_id in self._pending_pushes
+            )
+        if future:
+            self._pending_priorities[event.stream_id] = (event.weight, event.depends_on)
         await self.has_data.set()
 
-    async def _create_stream(self, request: h2.events.RequestReceived) -> None:
+    async def _create_stream(
+        self, request: h2.events.RequestReceived, *, push_parent: int | None = None
+    ) -> None:
+        # hyper-h2 emits PriorityUpdated again *after* RequestReceived. Read the
+        # attached event now so even an eager app sees the HEADERS priority.
+        initial = self._pending_priorities.pop(request.stream_id, None)
+        if request.priority_updated is not None:
+            initial = (request.priority_updated.weight, request.priority_updated.depends_on)
+        weight, depends_on = initial or (16, push_parent or 0)
         raw_path: bytes | None = None
         protocol: bytes | None = None
         for name, value in request.headers:
@@ -618,11 +651,15 @@ class H2Protocol:
                 self.tls,
             )
         self.stream_buffers[request.stream_id] = StreamBuffer(self.context.event_class)
+        # RFC 7540 section 5.3.5 gives a pushed stream a non-exclusive dependency
+        # on the stream carrying its PUSH_PROMISE, unless explicitly prioritized.
         try:
-            self.priority.insert_stream(request.stream_id)
+            self.priority.insert_stream(request.stream_id, depends_on=push_parent)
         except priority.DuplicateStreamError:
-            # Received PRIORITY frame before HEADERS frame
-            pass
+            # Another stream may have named this push as its parent, creating a
+            # placeholder without setting the pushed stream's own priority.
+            if push_parent is not None and initial is None:
+                self.priority.reprioritize(request.stream_id, depends_on=push_parent)
         else:
             self.priority.block(request.stream_id)
 
@@ -645,6 +682,7 @@ class H2Protocol:
             raw_path=raw_path,
             state=self.connection_state,
             end_stream=request.stream_ended is not None,
+            priority={"weight": weight, "depends_on": depends_on},
         )
         if self.config.max_app_queue_size == 0 and method == b"CONNECT":
             # Trio's unbuffered channel can block even on websocket.connect.
@@ -666,7 +704,13 @@ class H2Protocol:
                 promised_stream_id=push_stream_id,
                 request_headers=request_headers,
             )
-            await self._flush()
+            # h2 has reserved the ID, but the client can still set priority
+            # while we flush PUSH_PROMISE, before the ASGI scope exists.
+            self._pending_pushes.add(push_stream_id)
+            try:
+                await self._flush()
+            finally:
+                self._pending_pushes.discard(push_stream_id)
         except h2.exceptions.ProtocolError:
             # Client does not accept push promises or we are trying to
             # push on a push promises request.
@@ -677,7 +721,7 @@ class H2Protocol:
                 headers=request_headers,
                 stream_ended=h2.events.StreamEnded(stream_id=push_stream_id),
             )
-            await self._create_stream(event)
+            await self._create_stream(event, push_parent=stream_id)
             await self._end_input(event.stream_id)
 
     async def _close_stream(self, stream_id: int) -> None:
@@ -691,6 +735,7 @@ class H2Protocol:
         if self.closed:
             return
         self.closed = True
+        self._pending_priorities.clear()
         self._pending_windows.clear()
         self._stream_credit.clear()
         if send_goaway:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from hypercorn.typing import ConnectionState
+from hypercorn.typing import ConnectionState, HTTPResponsePriority
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,7 @@ class Request(Event):
     raw_path: bytes
     state: ConnectionState
     end_stream: bool = False
+    priority: HTTPResponsePriority | None = None
 
 
 @dataclass(frozen=True)
