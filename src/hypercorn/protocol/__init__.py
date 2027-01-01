@@ -69,8 +69,8 @@ class ProtocolWrapper:
 
     async def handle(self, event: Event) -> None:
         try:
-            return await self.protocol.handle(event)
-        except H2ProtocolAssumedError as error:
+            await self.protocol.handle(event)
+        except (H2ProtocolAssumedError, H2CProtocolRequiredError) as error:
             self.protocol = H2Protocol(
                 self.app,
                 self.config,
@@ -82,24 +82,15 @@ class ProtocolWrapper:
                 self.server,
                 self.send,
             )
-            await self.protocol.initiate()
-            # h11 stopped the idle timer for the HTTP/2 connection preface.
-            # The client may wait before opening its first stream.
-            await self.send(Updated(idle=True))
-            if error.data != b"":
-                return await self.protocol.handle(RawData(data=error.data))
-        except H2CProtocolRequiredError as error:
-            self.protocol = H2Protocol(
-                self.app,
-                self.config,
-                self.context,
-                self.task_group,
-                self.state,
-                self.ssl,
-                self.client,
-                self.server,
-                self.send,
-            )
-            await self.protocol.initiate(error.headers, error.settings)
-            if error.data != b"":
-                return await self.protocol.handle(RawData(data=error.data))
+            if isinstance(error, H2CProtocolRequiredError):
+                await self.protocol.initiate(error.headers, error.settings)
+            else:
+                await self.protocol.initiate()
+                # h11 stopped the idle timer for the HTTP/2 connection preface.
+                # The client may wait before opening its first stream.
+                await self.send(Updated(idle=True))
+            # Empty trailing data is normal when the client waits for 101.
+            if error.data:
+                await self.protocol.handle(RawData(data=error.data))
+            if error.eof:
+                await self.protocol.handle(RawData(data=b""))

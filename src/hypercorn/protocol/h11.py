@@ -25,7 +25,7 @@ from .ws_stream import WSStream
 from ..config import Config
 from ..events import Closed, Event, RawData, Updated, ZeroCopySend
 from ..typing import AppWrapper, ConnectionState, H11SendableEvent, TaskGroup, WorkerContext
-from ..utils import split_list_header
+from ..utils import split_list_header, UnexpectedEventError
 
 
 class SendfileData:
@@ -37,7 +37,7 @@ class SendfileData:
 
 
 class H2CProtocolRequiredError(Exception):
-    def __init__(self, data: bytes, request: h11.Request) -> None:
+    def __init__(self, data: bytes, eof: bool, request: h11.Request) -> None:
         settings = b""
         headers = [(b":method", request.method), (b":path", request.target)]
         for name, value in request.headers:
@@ -48,13 +48,15 @@ class H2CProtocolRequiredError(Exception):
             headers.append((name, value))
 
         self.data = data
+        self.eof = eof
         self.headers = headers
         self.settings = settings
 
 
 class H2ProtocolAssumedError(Exception):
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, eof: bool) -> None:
         self.data = data
+        self.eof = eof
 
 
 class H11WSConnection:
@@ -69,13 +71,19 @@ class H11WSConnection:
     def __init__(self, h11_connection: h11.Connection, stream_id: int) -> None:
         self.stream_id = stream_id
         self.buffer = bytearray(h11_connection.trailing_data[0])
+        self.eof = h11_connection.trailing_data[1]
         self.h11_connection = h11_connection
 
     def receive_data(self, data: bytes) -> None:
-        self.buffer.extend(data)
+        if data == b"":
+            self.eof = True
+        else:
+            self.buffer.extend(data)
 
-    def next_event(self) -> Data | type[h11.NEED_DATA]:
-        if self.buffer:
+    def next_event(self) -> h11.ConnectionClosed | Data | type[h11.NEED_DATA]:
+        if self.eof:
+            return h11.ConnectionClosed()
+        elif self.buffer:
             event = Data(stream_id=self.stream_id, data=bytes(self.buffer))
             self.buffer = bytearray()
             return event
@@ -132,8 +140,6 @@ class H11Protocol:
 
     async def handle(self, event: Event) -> None:
         match event:
-            case RawData(data=b"") if isinstance(self.connection, H11WSConnection):
-                await self._close_stream()
             case RawData():
                 self.connection.receive_data(event.data)
                 await self._handle_events()
@@ -211,29 +217,37 @@ class H11Protocol:
                 await self._close_connection()
                 break
             else:
-                if isinstance(event, h11.Request):
-                    await self.send(Updated(idle=False))
-                    if not await self._check_protocol(event):
+                match event, self.stream:
+                    case h11.ConnectionClosed(), WSStream():
+                        await self._close_stream()
                         break
-                    await self._create_stream(event)
-                elif event is h11.PAUSED:
-                    await self.can_read.clear()
-                    await self.can_read.wait()
-                elif isinstance(event, h11.ConnectionClosed) or event is h11.NEED_DATA:
-                    break
-                elif isinstance(event, h11.EndOfMessage):
-                    if self.stream is not None:
+                    case h11.ConnectionClosed() | h11.NEED_DATA(), _:
+                        break
+                    case h11.Data(), HTTPStream():
+                        await self.stream.handle(Body(stream_id=self.stream_id, data=event.data))
+                    case h11.Data(), None:
+                        pass
+                    case Data(), WSStream():
+                        await self.stream.handle(event)
+                    case Data(), None:
+                        pass
+                    case h11.EndOfMessage(), HTTPStream() | WSStream():
                         await self.stream.handle(
                             EndBody(stream_id=self.stream_id, headers=list(event.headers))
                         )
-                    await self._maybe_recycle()
-                elif self.stream is None:
-                    continue
-                elif isinstance(event, h11.Data):
-                    await self.stream.handle(Body(stream_id=self.stream_id, data=event.data))
-                elif isinstance(event, Data):
-                    # WebSocket pass through
-                    await self.stream.handle(event)
+                        await self._maybe_recycle()
+                    case h11.EndOfMessage(), None:
+                        await self._maybe_recycle()
+                    case h11.PAUSED(), _:
+                        await self.can_read.clear()
+                        await self.can_read.wait()
+                    case h11.Request(), None:
+                        await self.send(Updated(idle=False))
+                        if not await self._check_protocol(event):
+                            break
+                        await self._create_stream(event)
+                    case _, _:
+                        raise UnexpectedEventError(str(type(self.stream)), str(type(event)))
 
     async def _create_stream(self, request: h11.Request) -> None:
         upgrade_value = ""
@@ -248,7 +262,7 @@ class H11Protocol:
         if (
             b"upgrade" in connection_tokens
             and upgrade_value.lower() == "websocket"
-            and request.method.decode("ascii").upper() == "GET"
+            and request.method.decode("latin1").upper() == "GET"
         ):
             self.stream = WSStream(
                 self.app,
@@ -390,9 +404,8 @@ class H11Protocol:
         mode = "off" if self.ssl else self.config.http2_cleartext_mode(self.client)
         preface = event.method == b"PRI" and event.target == b"*" and event.http_version == b"2.0"
         if preface and mode in {"both", "prior-knowledge"}:
-            raise H2ProtocolAssumedError(
-                b"PRI * HTTP/2.0\r\n\r\n" + self.connection.trailing_data[0]
-            )
+            data, eof = self.connection.trailing_data
+            raise H2ProtocolAssumedError(b"PRI * HTTP/2.0\r\n\r\n" + data, eof)
         if preface or mode == "prior-knowledge":
             await self._send_error_response(400)
             await self._close_connection()
@@ -436,5 +449,6 @@ class H11Protocol:
                     reason=b"Switching Protocols",
                 )
             )
-            raise H2CProtocolRequiredError(self.connection.trailing_data[0], event)
+            data, eof = self.connection.trailing_data
+            raise H2CProtocolRequiredError(data, eof, event)
         return True

@@ -9,11 +9,13 @@ import h11
 import pytest
 import pytest_asyncio
 from _pytest.monkeypatch import MonkeyPatch
+from h2.connection import H2Connection
 
 import hypercorn.protocol.h11
 from hypercorn.asyncio.worker_context import EventWrapper, WorkerContext
 from hypercorn.config import Config
 from hypercorn.events import Closed, RawData, Updated, ZeroCopySend
+from hypercorn.protocol import ProtocolWrapper
 from hypercorn.protocol.events import (
     Body,
     Data,
@@ -24,6 +26,7 @@ from hypercorn.protocol.events import (
     StreamClosed,
     ZeroCopySend as StreamZeroCopySend,
 )
+from hypercorn.protocol.h2 import H2Protocol
 from hypercorn.protocol.h11 import H2CProtocolRequiredError, H2ProtocolAssumedError, H11Protocol
 from hypercorn.protocol.http_stream import HTTPStream
 from hypercorn.protocol.ws_stream import WSStream
@@ -34,9 +37,7 @@ BASIC_HEADERS = [("Host", "hypercorn"), ("Connection", "close")]
 
 @pytest_asyncio.fixture(name="protocol")  # type: ignore[untyped-decorator]
 async def _protocol(monkeypatch: MonkeyPatch) -> H11Protocol:
-    MockHTTPStream = Mock()  # noqa: N806
-    MockHTTPStream.return_value = AsyncMock(spec=HTTPStream)
-    monkeypatch.setattr(hypercorn.protocol.h11, "HTTPStream", MockHTTPStream)
+    monkeypatch.setattr(HTTPStream, "handle", AsyncMock())
     context = Mock()
     context.event_class.return_value = AsyncMock(spec=IOEvent)
     context.mark_request = AsyncMock()
@@ -647,6 +648,7 @@ async def test_protocol_handle_h2c_upgrade(protocol: H11Protocol) -> None:
         (b"http2-settings", b"abcd"),
     ]
     assert exc_info.value.settings == b"abcd"
+    assert not exc_info.value.eof
 
 
 @pytest.mark.asyncio
@@ -723,6 +725,85 @@ async def test_protocol_handle_h2_prior(protocol: H11Protocol) -> None:
         await protocol.handle(RawData(data=b"PRI * HTTP/2.0\r\n\r\nbbb"))
 
     assert exc_info.value.data == b"PRI * HTTP/2.0\r\n\r\nbbb"
+    assert not exc_info.value.eof
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upgrade", [True, False])
+@pytest.mark.parametrize("eof", [True, False])
+async def test_h2_switch_forwards_only_real_eof(upgrade: bool, eof: bool) -> None:
+    client = H2Connection()
+    if upgrade:
+        settings = client.initiate_upgrade_connection()
+        assert settings is not None
+        request = (
+            b"GET / HTTP/1.1\r\nHost: test\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+            b"Upgrade: h2c\r\nHTTP2-Settings: " + settings + b"\r\n\r\n"
+        )
+    else:
+        client.initiate_connection()
+        request = client.data_to_send()
+
+    send = AsyncMock()
+    tasks = Mock(spawn_app=AsyncMock(return_value=AsyncMock()))
+    wrapper = ProtocolWrapper(
+        Mock(), Config(), WorkerContext(None), tasks, ConnectionState({}), False, None, None, send
+    )
+    if eof:
+        # h11 already has the complete request when the peer half-closes.
+        http1 = wrapper.protocol
+        assert isinstance(http1, H11Protocol)
+        http1.connection.receive_data(request)
+        await wrapper.handle(RawData(b""))
+    else:
+        await wrapper.handle(RawData(request))
+    http2 = wrapper.protocol
+    assert isinstance(http2, H2Protocol)
+    assert http2.closed is eof
+    if upgrade:
+        tasks.spawn_app.assert_awaited_once()
+        if not eof:
+            # The client waited for 101 before sending the connection preface.
+            await wrapper.handle(RawData(client.data_to_send()))
+            assert not http2.closed
+    else:
+        assert call(Updated(idle=True)) in send.await_args_list
+    await wrapper.handle(Closed())
+
+
+@pytest.mark.asyncio
+async def test_protocol_handle_websocket_upgrade_with_eof(protocol: H11Protocol) -> None:
+    await protocol.handle(
+        RawData(
+            data=(
+                b"GET / HTTP/1.1\r\nHost: hypercorn\r\n"
+                b"connection: Upgrade\r\n"
+                b"sec-websocket-version: 13\r\n"
+                b"sec-websocket-key: UnQ3lpJAH6j2PslA993iKQ==\r\n"
+                b"upgrade: websocket\r\n\r\n"
+            )
+        )
+    )
+    assert protocol.stream is not None
+    await protocol.handle(RawData(data=b""))
+    assert protocol.stream is None
+
+
+@pytest.mark.asyncio
+async def test_websocket_upgrade_with_buffered_eof(protocol: H11Protocol) -> None:
+    put = AsyncMock()
+    protocol.task_group.spawn_app.return_value = put  # type: ignore
+    protocol.connection.receive_data(
+        b"GET / HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: UnQ3lpJAH6j2PslA993iKQ==\r\n\r\n"
+    )
+    await protocol.handle(RawData(b""))
+    assert protocol.stream is None
+    await protocol.handle(Closed())
+    assert put.await_args_list == [
+        call({"type": "websocket.connect"}),
+        call({"type": "websocket.disconnect", "code": 1006, "reason": None}),
+    ]
 
 
 @pytest.mark.asyncio

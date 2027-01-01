@@ -153,6 +153,14 @@ class Config:
     wsgi_max_body_size = 16 * 1024 * 1024 * BYTES
 
     def __init__(self) -> None:
+        # Keep subclass defaults, but isolate in-place changes to each instance.
+        self._bind = list(self._bind)
+        self._insecure_bind = list(self._insecure_bind)
+        self._quic_bind = list(self._quic_bind)
+        self.alpn_protocols = list(self.alpn_protocols)
+        self.alt_svc_headers = list(self.alt_svc_headers)
+        self.server_names = list(self.server_names)
+
         # A Config subclass can also supply settings as class attributes.
         for name in H2_SETTING_LIMITS:
             validate_h2_setting(name, getattr(self, name))
